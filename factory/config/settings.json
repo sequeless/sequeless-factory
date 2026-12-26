@@ -1,0 +1,10 @@
+{
+  "org": "sequeless",
+  "intakeRepo": "sequeless/sequeless-home",
+  "targetRepo": "sequeless/sequeless-prototype",
+  "label": "factory",
+  "slots": 1,
+  "attempts": 1,
+  "runTimeoutMin": 60,
+  "model": "qwen-agent:latest"
+}
