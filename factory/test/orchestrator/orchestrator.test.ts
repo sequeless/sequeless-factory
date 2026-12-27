@@ -939,6 +939,17 @@ describe("validateSpecFiles", () => {
     expect(validateSpecFiles(files).length).toBeGreaterThan(0);
   });
 
+  it("reads a kind with a trailing comment, and scans a long run of spaces in linear time", () => {
+    const readme = goodFiles()[0]!;
+    const commented = readme.content.replace("kind: test", "kind: test   # the check kind");
+    expect(validateSpecFiles([{ ...readme, content: commented }])).toEqual([]);
+
+    const padded = readme.content.replace("kind: test", `kind: test ${" ".repeat(50_000)}x`);
+    const start = performance.now();
+    expect(validateSpecFiles([{ ...readme, content: padded }])).toContain("a check has an unknown kind");
+    expect(performance.now() - start).toBeLessThan(1_000);
+  });
+
   it("does not change its input and does not throw on odd text", () => {
     const files = goodFiles();
     const copy = structuredClone(files);

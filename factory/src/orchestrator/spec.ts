@@ -55,7 +55,9 @@ function checkReadme(content: unknown): string[] {
   for (const line of block) {
     const match = /^\s*(?:-\s+)?kind:\s*(.*)$/.exec(line);
     if (match === null) continue;
-    const kind = (match[1] ?? "").replace(/\s+#.*$/, "").trim().replace(/^["']|["']$/g, "");
+    // `\s#`, not `\s+#`: the trim below removes the whitespace that the shorter pattern leaves,
+    // and `\s+#` scans a long run of spaces once per start position (quadratic on agent output).
+    const kind = (match[1] ?? "").replace(/\s#.*$/, "").trim().replace(/^["']|["']$/g, "");
     if (!KINDS.has(kind)) errors.push("a check has an unknown kind");
     else if (kind === "test") tests++;
   }
