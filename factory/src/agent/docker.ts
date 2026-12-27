@@ -1,5 +1,6 @@
 // The Docker client. The real launch goes through an injected ProcessRunner, so tests never start Docker.
 import { execFile } from "node:child_process";
+import { accessSync, constants } from "node:fs";
 import { buildKillArgv, buildListRunnersArgv } from "./argv";
 
 export interface ExecOptions {
@@ -29,13 +30,46 @@ export type ProcessRunner = (args: string[], o: ExecOptions & { signal: AbortSig
 const CONTROL_TIMEOUT_MS = 30_000;
 const MAX_STDOUT_BYTES = 4 * 1024 * 1024;
 
+/**
+ * Fixed directories where the docker CLI is looked for, in this order. PATH is not searched first,
+ * so a writable PATH entry cannot supply a different `docker` when one of these has it.
+ */
+export const DOCKER_DIRS: readonly string[] = [
+  "/usr/local/bin",
+  "/opt/homebrew/bin",
+  "/usr/bin",
+  "/bin",
+  "/Applications/Docker.app/Contents/Resources/bin",
+];
+
+/**
+ * The docker CLI as an absolute path in a fixed directory. If no fixed directory has it, this returns
+ * the bare name, and execFile then searches PATH as it did before, so unusual installs keep working.
+ */
+export function dockerBinary(): string {
+  for (const dir of DOCKER_DIRS) {
+    const candidate = `${dir}/docker`;
+    if (isExecutable(candidate)) return candidate;
+  }
+  return "docker";
+}
+
+function isExecutable(path: string): boolean {
+  try {
+    accessSync(path, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** The real ProcessRunner. It uses execFile, never a shell. Call it only from the live path. */
 export const execFileRunner: ProcessRunner = (args, o) =>
   new Promise<ExecResult>((resolve) => {
     let timedOut = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const child = execFile(
-      "docker",
+      dockerBinary(),
       args,
       { encoding: "utf8", maxBuffer: MAX_STDOUT_BYTES, windowsHide: true, signal: o.signal },
       (error, stdout) => {

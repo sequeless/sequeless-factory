@@ -1,10 +1,13 @@
+import { dirname, isAbsolute } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentTask } from "../../src/ports";
 import {
+  DOCKER_DIRS,
   RUNNER_NETWORK,
   buildKillArgv,
   buildRunArgv,
   createOpencodeAgent,
+  dockerBinary,
   runnerName,
   type DockerClient,
 } from "../../src/agent";
@@ -172,5 +175,12 @@ describe("createOpencodeAgent", () => {
     expect(calls[0]!.argv).toEqual(buildRunArgv({ ...task, timeoutMin: 7 }, opts));
     expect(calls[0]!.stdin).toBe(task.prompt);
     expect(calls[0]!.timeoutMs).toBe(7 * 60_000);
+  });
+});
+
+describe("docker binary", () => {
+  it("is an absolute path in a fixed directory, or the bare name when no fixed directory has it", () => {
+    const bin = dockerBinary();
+    expect(bin === "docker" || (isAbsolute(bin) && DOCKER_DIRS.includes(dirname(bin)))).toBe(true);
   });
 });
