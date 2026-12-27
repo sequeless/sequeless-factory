@@ -14,7 +14,7 @@ check() { # check <description> <command...>
 
 check "docker-compose.yml exists" test -f "$compose"
 
-if [ -f "$compose" ]; then
+if [[ -f "$compose" ]]; then
   check "service llm-proxy present" grep -Eq '^[[:space:]]+llm-proxy:[[:space:]]*$' "$compose"
   check "service forwarder present" grep -Eq '^[[:space:]]+forwarder:[[:space:]]*$' "$compose"
   check "llm-proxy carries tag:llm-proxy" grep -q 'tag:llm-proxy' "$compose"
@@ -27,7 +27,7 @@ fi
 check ".env.example exists" test -f "$example"
 check ".env.example contains TS_AUTHKEY=" grep -q '^TS_AUTHKEY=' "$example"
 
-if command -v docker >/dev/null 2>&1 && [ -f "$compose" ]; then
+if command -v docker >/dev/null 2>&1 && [[ -f "$compose" ]]; then
   # --env-file avoids needing a real .env; the example is enough for validation.
   check "docker compose config -q" docker compose -f "$compose" --env-file "$example" config -q
 else

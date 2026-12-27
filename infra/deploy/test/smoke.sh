@@ -25,7 +25,7 @@ runner_net_internal() {
 
 check "docker-compose.yml exists" test -f "$compose"
 
-if [ -f "$compose" ]; then
+if [[ -f "$compose" ]]; then
   for s in orchestrator page egress; do
     check "service $s present" grep -Eq "^  $s:[[:space:]]*$" "$compose"
   done
@@ -38,7 +38,7 @@ else
   fail=1
 fi
 
-if command -v docker >/dev/null 2>&1 && [ -f "$compose" ]; then
+if command -v docker >/dev/null 2>&1 && [[ -f "$compose" ]]; then
   check "docker compose config -q" docker compose -f "$compose" config -q
 else
   echo "skip docker compose config -q (docker not available or no compose file)"
