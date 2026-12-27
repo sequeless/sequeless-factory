@@ -1,0 +1,39 @@
+# llm-proxy: a tagged Tailscale node that relays TCP 11434 on the tailnet to the
+# Ollama on the owner's Mac. Spec: docs/specs/s1/HOME-1.md.
+#
+# Start: docker compose up -d   (run in this directory)
+# The real TS_AUTHKEY goes in .env (mode 600). .env is git-ignored. Never commit it.
+name: llm-proxy
+
+services:
+  llm-proxy:
+    # The Tailscale node. Kernel mode (TS_USERSPACE=false) so that the forwarder,
+    # which shares this network namespace, receives tailnet traffic on TCP 11434.
+    image: tailscale/tailscale:stable
+    hostname: llm-proxy
+    environment:
+      TS_AUTHKEY: ${TS_AUTHKEY}
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_USERSPACE: "false"
+      # Tag only. Not an exit node, no routes, no SSH.
+      TS_EXTRA_ARGS: "--advertise-tags=tag:llm-proxy"
+    volumes:
+      # Node identity survives a restart.
+      - llm-proxy-state:/var/lib/tailscale
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    cap_add:
+      - net_admin
+    restart: unless-stopped
+
+  forwarder:
+    # Relays TCP 11434 to Ollama on the Mac. It adds no key and no other port.
+    # It publishes no ports: the only path in is the tailnet node above.
+    image: alpine/socat:latest
+    entrypoint: ["socat"]
+    command: ["TCP-LISTEN:11434,fork,reuseaddr", "TCP:host.docker.internal:11434"]
+    network_mode: service:llm-proxy
+    restart: unless-stopped
+
+volumes:
+  llm-proxy-state:

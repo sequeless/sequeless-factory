@@ -1,0 +1,2 @@
+# The real auth key lives here (mode 600). Never commit it.
+.env
