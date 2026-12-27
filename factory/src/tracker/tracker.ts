@@ -105,6 +105,14 @@ interface ProjectView {
   items: ProjectItem[];
 }
 
+/** A queue entry after the add step: its Project item ID, and its pin now and in the order. */
+interface PlacedItem {
+  itemId: string;
+  id: string;
+  now: boolean;
+  want: boolean;
+}
+
 function parseItemId(itemId: string): { repo: string; number: number } {
   const m = ITEM_PATTERN.exec(itemId);
   if (m === null) throw new RangeError(`invalid item id: ${itemId}`);
@@ -154,7 +162,7 @@ function fieldId(fields: { id: string; name: string }[], name: string): string {
 function toProjectItem(node: GhProjectNode): ProjectItem {
   const c = node.content;
   const key =
-    c && c.number !== undefined && c.repository !== undefined
+    c?.number !== undefined && c.repository !== undefined
       ? `${c.repository.nameWithOwner}#${c.number}`
       : undefined;
   // A pin is a non-empty Pinned text. Whitespace shows nothing in the Project, so it is not a pin.
@@ -280,6 +288,33 @@ export function createTracker(o: TrackerOptions): Tracker {
     return data.addProjectV2ItemById.item.id;
   }
 
+  /** Writes each pin that differs from the Project. */
+  async function writePins(view: ProjectView, placed: readonly PlacedItem[]): Promise<void> {
+    for (const p of placed) {
+      if (p.want === p.now) continue;
+      if (p.want) {
+        await writeGql(SET_FIELD, {
+          projectId: view.projectId,
+          itemId: p.id,
+          fieldId: view.pinnedField,
+          value: { text: PIN_TEXT },
+        });
+      } else {
+        await writeGql(CLEAR_FIELD, { projectId: view.projectId, itemId: p.id, fieldId: view.pinnedField });
+      }
+    }
+  }
+
+  /** Deletes the issues that are not in the order. Other Project rows are left alone. */
+  async function deleteUnwanted(view: ProjectView, sorted: readonly QueueEntry[]): Promise<void> {
+    const wanted = new Set(sorted.map((e) => e.itemId));
+    for (const item of view.items) {
+      if (item.key !== undefined && !wanted.has(item.key)) {
+        await writeGql(DELETE_ITEM, { projectId: view.projectId, itemId: item.pvtiId });
+      }
+    }
+  }
+
   // ---- The port ---------------------------------------------------------
 
   const tracker: Tracker = {
@@ -347,7 +382,7 @@ export function createTracker(o: TrackerOptions): Tracker {
       }
 
       // 1. Add the missing items.
-      const placed: { itemId: string; id: string; now: boolean; want: boolean }[] = [];
+      const placed: PlacedItem[] = [];
       for (const e of sorted) {
         let cur = known.get(e.itemId);
         if (cur === undefined) {
@@ -367,27 +402,10 @@ export function createTracker(o: TrackerOptions): Tracker {
       }
 
       // 3. Write the pins that change.
-      for (const p of placed) {
-        if (p.want === p.now) continue;
-        if (p.want) {
-          await writeGql(SET_FIELD, {
-            projectId: view.projectId,
-            itemId: p.id,
-            fieldId: view.pinnedField,
-            value: { text: PIN_TEXT },
-          });
-        } else {
-          await writeGql(CLEAR_FIELD, { projectId: view.projectId, itemId: p.id, fieldId: view.pinnedField });
-        }
-      }
+      await writePins(view, placed);
 
-      // 4. Delete the issues that are not in the order. Other Project rows are left alone.
-      const wanted = new Set(sorted.map((e) => e.itemId));
-      for (const item of view.items) {
-        if (item.key !== undefined && !wanted.has(item.key)) {
-          await writeGql(DELETE_ITEM, { projectId: view.projectId, itemId: item.pvtiId });
-        }
-      }
+      // 4. Delete the issues that are not in the order.
+      await deleteUnwanted(view, sorted);
     },
 
     async setState(itemId, state: ItemState) {
