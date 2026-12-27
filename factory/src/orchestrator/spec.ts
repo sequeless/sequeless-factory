@@ -4,6 +4,8 @@ import type { FileChange, WorkItem } from "../ports";
 
 /** Exactly one README of a spec directory: docs/specs/<name>/README.md. */
 const SPEC_README = /^docs\/specs\/[^/]+\/README\.md$/;
+/** A yaml line `kind: value`, with an optional list dash. The value keeps any leading white space. */
+const KIND_LINE = /^\s*(?:-\s+)?kind:(.*)$/;
 const KINDS: ReadonlySet<string> = new Set(["test", "owner"]);
 
 /**
@@ -21,13 +23,7 @@ export function validateSpecFiles(files: readonly FileChange[]): string[] {
       errors.push("a path is empty or not text");
       continue;
     }
-    if (path.startsWith("/") || /^[A-Za-z]:/.test(path)) errors.push("a path is absolute");
-    if (path.includes("\\")) errors.push("a path has a backslash");
-    const segments = path.split("/");
-    // "." is refused too: "./.github/x" would otherwise pass the .github check below.
-    if (segments.some((s) => s === "." || s === "..")) errors.push("a path has a . or .. segment");
-    if (segments.some((s) => s === "")) errors.push("a path has an empty segment");
-    if (path === ".github" || path.startsWith(".github/")) errors.push("a path is in .github");
+    errors.push(...pathErrors(path));
     if (SPEC_README.test(path)) readmes.push(f);
   }
 
@@ -40,6 +36,19 @@ export function validateSpecFiles(files: readonly FileChange[]): string[] {
   return errors;
 }
 
+/** The errors of one path. An empty list means the path passes these checks. */
+function pathErrors(path: string): string[] {
+  const errors: string[] = [];
+  if (path.startsWith("/") || /^[A-Za-z]:/.test(path)) errors.push("a path is absolute");
+  if (path.includes("\\")) errors.push("a path has a backslash");
+  const segments = path.split("/");
+  // "." is refused too: "./.github/x" would otherwise pass the .github check below.
+  if (segments.includes(".") || segments.includes("..")) errors.push("a path has a . or .. segment");
+  if (segments.includes("")) errors.push("a path has an empty segment");
+  if (path === ".github" || path.startsWith(".github/")) errors.push("a path is in .github");
+  return errors;
+}
+
 /** The title, the yaml block and the kinds of the checks. */
 function checkReadme(content: unknown): string[] {
   if (typeof content !== "string") return ["README is not text"];
@@ -47,17 +56,17 @@ function checkReadme(content: unknown): string[] {
   const lines = content.split(/\r?\n/);
   const errors: string[] = [];
   const first = lines.find((line) => line.trim() !== "");
-  if (first === undefined || !first.startsWith("# ")) errors.push("README does not start with a title");
+  if (!first?.startsWith("# ")) errors.push("README does not start with a title");
 
   const block = yamlBlock(lines);
   if (block === undefined) return [...errors, "README has no yaml block"];
 
   let tests = 0;
   for (const line of block) {
-    const match = /^\s*(?:-\s+)?kind:\s*(.*)$/.exec(line);
+    const match = KIND_LINE.exec(line);
     if (match === null) continue;
-    // `\s#`, not `\s+#`: the trim below removes the whitespace that the shorter pattern leaves,
-    // and `\s+#` scans a long run of spaces once per start position (quadratic on agent output).
+    // The value keeps its leading white space here; the trim below removes it. `\s#`, not `\s+#`:
+    // `\s+#` scans a long run of spaces once per start position (quadratic on agent output).
     const kind = (match[1] ?? "").replace(/\s#.*$/, "").trim().replace(/^["']|["']$/g, "");
     if (!KINDS.has(kind)) errors.push("a check has an unknown kind");
     else if (kind === "test") tests++;
