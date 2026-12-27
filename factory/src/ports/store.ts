@@ -1,5 +1,5 @@
 import type { ItemState } from "../core/states";
-import type { QueueEntry, WorkItem } from "./types";
+import type { IntakeEvent, QueueEntry, WorkItem } from "./types";
 
 export interface TransitionPatch {
   attempts?: number;
@@ -28,4 +28,13 @@ export interface Store {
   slotsInUse(): Promise<number>;
   /** True the first time a key is seen, false after. */
   markSeen(key: string): Promise<boolean>;
+  /**
+   * Durable intake queue. Atomic: false if `e.key` was enqueued before, also after ackEvent.
+   * The receiver and the poll both call it, so one GitHub event gives one entry.
+   */
+  enqueueEvent(e: IntakeEvent): Promise<boolean>;
+  /** Copies of the unacknowledged events, in insertion order. */
+  pendingEvents(): Promise<IntakeEvent[]>;
+  /** Removes the entry and keeps its key as seen. Unknown keys are ignored. */
+  ackEvent(key: string): Promise<void>;
 }

@@ -344,7 +344,8 @@ describe("S1-A2: the worker decides each event", () => {
   });
 
   it("processes events from the receiver through the durable queue, and refuses a bad signature", async () => {
-    const env = await startedEnv({ stopped: true });
+    // No open issues: reconcile must find nothing, so only the signed event creates work.
+    const env = await startedEnv({ stopped: true, issues: [] });
     const receiver = createReceiver({ secret: "s3cret", rules: rulesFromSettings(base), store: env.store });
     const body = JSON.stringify({
       action: "opened",

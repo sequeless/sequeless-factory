@@ -1,0 +1,3 @@
+node_modules/
+factory/config/settings.local.json
+factory/state/

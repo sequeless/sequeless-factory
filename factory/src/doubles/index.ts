@@ -44,6 +44,10 @@ export function createMemoryStore(): Store {
   const items = new Map<string, WorkItem>();
   const seen = new Set<string>();
   let queue: QueueEntry[] = [];
+  // Pending intake events, keyed by event key. Map keeps insertion order.
+  const events = new Map<string, IntakeEvent>();
+  // Every key ever enqueued, so that an acknowledged key stays seen.
+  const eventKeys = new Set<string>();
 
   return {
     async create(item) {
@@ -105,6 +109,21 @@ export function createMemoryStore(): Store {
       if (seen.has(key)) return false;
       seen.add(key);
       return true;
+    },
+
+    async enqueueEvent(e) {
+      if (eventKeys.has(e.key)) return false;
+      eventKeys.add(e.key);
+      events.set(e.key, clone(e));
+      return true;
+    },
+
+    async pendingEvents() {
+      return [...events.values()].map(clone);
+    },
+
+    async ackEvent(key) {
+      events.delete(key);
     },
   };
 }
