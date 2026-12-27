@@ -21,19 +21,10 @@ type Placement = [id: string, at: number];
  */
 export function orderQueue(items: readonly OrderItem[], pins: readonly Pin[]): string[] {
   const n = items.length;
-  const byId = new Map<string, OrderItem>();
-  for (const item of items) {
-    if (byId.has(item.id)) throw new RangeError(`duplicate queue item: ${item.id}`);
-    byId.set(item.id, item);
-  }
+  const byId = indexItems(items);
   if (n === 0) return [];
 
-  const pinned = new Map<string, number>();
-  for (const pin of pins) {
-    if (!byId.has(pin.id)) continue;
-    if (pinned.has(pin.id)) throw new RangeError(`duplicate pin: ${pin.id}`);
-    pinned.set(pin.id, clampPosition(pin.position, n));
-  }
+  const pinned = pinnedPositions(byId, pins, n);
 
   // Fixed items: pins first, then slot items. Each group is placed by (position, id).
   const pinPlacements: Placement[] = [...pinned].sort(byPositionThenId);
@@ -63,6 +54,27 @@ export function orderQueue(items: readonly OrderItem[], pins: readonly Pin[]): s
   return order;
 }
 
+/** Maps each item ID to its item. Throws on a duplicate ID. */
+function indexItems(items: readonly OrderItem[]): Map<string, OrderItem> {
+  const byId = new Map<string, OrderItem>();
+  for (const item of items) {
+    if (byId.has(item.id)) throw new RangeError(`duplicate queue item: ${item.id}`);
+    byId.set(item.id, item);
+  }
+  return byId;
+}
+
+/** The pins of items in the queue, each with its clamped position. Throws on a duplicate pin. */
+function pinnedPositions(byId: ReadonlyMap<string, OrderItem>, pins: readonly Pin[], n: number): Map<string, number> {
+  const pinned = new Map<string, number>();
+  for (const pin of pins) {
+    if (!byId.has(pin.id)) continue;
+    if (pinned.has(pin.id)) throw new RangeError(`duplicate pin: ${pin.id}`);
+    pinned.set(pin.id, clampPosition(pin.position, n));
+  }
+  return pinned;
+}
+
 /** The position itself if free, else the nearest free one after it, else the nearest before it. */
 function nearestFree(placed: readonly (string | undefined)[], want: number): number {
   for (let p = want; p < placed.length; p++) {
@@ -84,5 +96,7 @@ function byPositionThenId(a: Placement, b: Placement): number {
 }
 
 function compareText(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
 }

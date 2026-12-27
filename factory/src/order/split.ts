@@ -82,7 +82,7 @@ function dedent(lines: readonly string[]): string[] {
 }
 
 function leadingWhitespace(line: string): number {
-  return line.match(/^[ \t]*/)?.[0].length ?? 0;
+  return /^[ \t]*/.exec(line)?.[0].length ?? 0;
 }
 
 /** The body text, then the parent line. A body with no text is the parent line alone. */
