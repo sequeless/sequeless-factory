@@ -321,7 +321,7 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
 
   async function finishRun(id: string, timedOut: boolean, result: RunResult | undefined, thrown: unknown): Promise<void> {
     const item = await store.get(id);
-    if (item === undefined || item.state !== "spec") {
+    if (item?.state !== "spec") {
       throw new Error(`run ended for ${id}, which is not in spec`);
     }
     if (timedOut) return attemptFailed(item, "timeout");
@@ -455,7 +455,7 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
         await schedule();
       });
       if (inflight.size > 0) {
-        await Promise.allSettled([...inflight]);
+        await Promise.allSettled(inflight);
         continue;
       }
       const pending = await store.pendingEvents();
