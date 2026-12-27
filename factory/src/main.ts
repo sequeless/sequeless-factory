@@ -108,7 +108,9 @@ async function main(): Promise<void> {
   process.once("SIGTERM", () => void shutdown());
 }
 
-main().catch((err: unknown) => {
+try {
+  await main();
+} catch (err: unknown) {
   console.error("factory: failed to start:", errorText(err));
   process.exitCode = 1;
-});
+}
