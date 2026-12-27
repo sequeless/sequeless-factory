@@ -24,7 +24,8 @@ export function validateSpecFiles(files: readonly FileChange[]): string[] {
     if (path.startsWith("/") || /^[A-Za-z]:/.test(path)) errors.push("a path is absolute");
     if (path.includes("\\")) errors.push("a path has a backslash");
     const segments = path.split("/");
-    if (segments.some((s) => s === "..")) errors.push("a path has a .. segment");
+    // "." is refused too: "./.github/x" would otherwise pass the .github check below.
+    if (segments.some((s) => s === "." || s === "..")) errors.push("a path has a . or .. segment");
     if (segments.some((s) => s === "")) errors.push("a path has an empty segment");
     if (path === ".github" || path.startsWith(".github/")) errors.push("a path is in .github");
     if (SPEC_README.test(path)) readmes.push(f);

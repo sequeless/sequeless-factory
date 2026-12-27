@@ -931,6 +931,8 @@ describe("validateSpecFiles", () => {
     ["a backslash", [...goodFiles(), { path: "a\\b", content: "" }]],
     ["a dot-dot segment", [...goodFiles(), { path: "a/../b", content: "" }]],
     [".github", [...goodFiles(), { path: ".github/x", content: "" }]],
+    ["a dot segment in front of .github", [...goodFiles(), { path: "./.github/workflows/x.yml", content: "" }]],
+    ["a dot segment", [...goodFiles(), { path: "docs/./specs/x", content: "" }]],
     ["two READMEs", [...goodFiles(), { path: "docs/specs/two/README.md", content: goodFiles()[0]!.content }]],
     ["a README outside docs/specs", [{ path: "README.md", content: goodFiles()[0]!.content }]],
     ["no yaml block", [{ path: "docs/specs/demo/README.md", content: "# Title\n\ntext\n" }]],
