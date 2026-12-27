@@ -348,8 +348,8 @@ describe("createSubIssues", () => {
 
     expect(second).toEqual(first);
     expect(createsAfterFirst).toBe(2);
-    expect(fake.creates().length).toBe(2);
-    expect(fake.links(PARENT).length).toBe(2);
+    expect(fake.creates()).toHaveLength(2);
+    expect(fake.links(PARENT)).toHaveLength(2);
   });
 
   it("creates only the missing drafts when some exist", async () => {
@@ -359,7 +359,7 @@ describe("createSubIssues", () => {
 
     expect(out[0]!.number).toBe(a!.number);
     expect(out).toHaveLength(2);
-    expect(fake.creates().length).toBe(2);
+    expect(fake.creates()).toHaveLength(2);
   });
 
   it("reuses an issue only when the bot made it", async () => {
@@ -374,7 +374,7 @@ describe("createSubIssues", () => {
 
     expect(out[0]!.number).not.toBe(50);
     expect(out[0]!.authorId).toBe(BOT);
-    expect(fake.creates().length).toBe(1);
+    expect(fake.creates()).toHaveLength(1);
   });
 
   it("does not reuse a sub-issue of another parent", async () => {
