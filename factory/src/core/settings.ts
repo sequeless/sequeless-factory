@@ -28,7 +28,7 @@ export class SettingsError extends Error {
   readonly issues: readonly string[];
 
   constructor(issues: readonly string[], missing: readonly string[] = []) {
-    super(`invalid settings: ${[...issues, ...missing.map((k) => `missing ${k}`)].join("; ")}`);
+    super(`invalid settings: ${problemList(issues, missing).join("; ")}`);
     this.name = "SettingsError";
     this.issues = issues;
     this.missing = missing;
@@ -68,37 +68,55 @@ function isObject(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
+/** The issue texts, then one "missing" entry for each missing key. */
+function problemList(issues: readonly string[], missing: readonly string[]): string[] {
+  return [...issues, ...missing.map((k) => `missing ${k}`)];
+}
+
+/** The local overlay. No local file gives an empty overlay. Throws SettingsError if it is not an object. */
+function overlayOf(local: unknown): Record<string, unknown> {
+  if (local === undefined) return {};
+  if (!isObject(local)) throw new SettingsError(["local settings must be a JSON object"]);
+  return local;
+}
+
+/** One issue for each key of the merged settings that the schema does not know. */
+function unknownKeyIssues(merged: Record<string, unknown>): string[] {
+  return Object.keys(merged)
+    .filter((key) => !Object.hasOwn(SCHEMA, key))
+    .map((key) => `unknown setting "${key}"`);
+}
+
+/** Owner values are required only for live paths. */
+function isRequired(rule: Rule, live: boolean | undefined): boolean {
+  return !rule.owner || Boolean(live);
+}
+
+/** A list is copied and frozen. Any other value is returned as it is. */
+function frozenCopy(value: unknown): unknown {
+  return Array.isArray(value) ? Object.freeze([...value]) : value;
+}
+
 /**
  * Overlays `local` on `defaults`, key by key. Neither input is mutated.
  * `local` may be undefined (no local file). Throws SettingsError on any problem.
  */
-export function resolveSettings(defaults: unknown, local: unknown | undefined, opts: { live: true }): LiveSettings;
+export function resolveSettings(defaults: unknown, local: unknown, opts: { live: true }): LiveSettings;
 export function resolveSettings(defaults: unknown, local?: unknown, opts?: { live?: false }): Settings;
 export function resolveSettings(defaults: unknown, local?: unknown, opts: { live?: boolean } = {}): Settings {
   if (!isObject(defaults)) throw new SettingsError(["defaults must be a JSON object"]);
-  let overlay: Record<string, unknown> = {};
-  if (local !== undefined) {
-    if (!isObject(local)) throw new SettingsError(["local settings must be a JSON object"]);
-    overlay = local;
-  }
 
-  const merged: Record<string, unknown> = { ...defaults, ...overlay };
-  const issues: string[] = [];
+  const merged: Record<string, unknown> = { ...defaults, ...overlayOf(local) };
+  const issues = unknownKeyIssues(merged);
   const missing: string[] = [];
-
-  for (const key of Object.keys(merged)) {
-    if (!Object.hasOwn(SCHEMA, key)) issues.push(`unknown setting "${key}"`);
-  }
-
   const out: Record<string, unknown> = {};
+
   for (const [key, rule] of Object.entries(SCHEMA)) {
     const value = Object.hasOwn(merged, key) ? merged[key] : undefined;
     if (value === undefined) {
-      if (!rule.owner || opts.live) missing.push(key);
-      continue;
-    }
-    if (rule.ok(value)) {
-      out[key] = Array.isArray(value) ? Object.freeze([...value]) : value;
+      if (isRequired(rule, opts.live)) missing.push(key);
+    } else if (rule.ok(value)) {
+      out[key] = frozenCopy(value);
     } else {
       issues.push(`${key} must be ${rule.expect} (got ${JSON.stringify(value)})`);
     }
