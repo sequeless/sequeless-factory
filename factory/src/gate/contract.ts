@@ -54,3 +54,31 @@ export interface Gate {
   /** Inspect the target repository once and give one verdict. */
   inspect(): Promise<GateVerdict>;
 }
+
+/**
+ * Pure rules that turn raw facts into one check each. GATE-1 implements this port.
+ * GATE-2 consumes it through its dependencies, so the two items never share a file.
+ * Each rule is a pure function of its input: no network, no clock, no state.
+ */
+export interface GateRules {
+  /**
+   * Check that branch protection on the target branch requires every check in
+   * `required` and permits rebase merges. The check id is "branch-protection".
+   */
+  branchProtection(facts: BranchProtectionFacts, required: readonly string[]): GateCheck;
+  /**
+   * Check that every workflow `uses:` ref is a full 40-hex commit SHA. A movable
+   * tag or branch name fails. The check id is "workflow-pins".
+   */
+  workflowPins(uses: readonly WorkflowUse[]): GateCheck;
+  /**
+   * Check that an approving review is NOT required, because a required review
+   * stops auto-merge from ever starting. The check id is "review-setting".
+   */
+  reviewSetting(facts: BranchProtectionFacts): GateCheck;
+}
+
+/** Combine checks into one verdict. `ok` holds only when every check is `ok`. */
+export function combineChecks(checks: readonly GateCheck[]): GateVerdict {
+  return { ok: checks.every((c) => c.ok), checks };
+}
