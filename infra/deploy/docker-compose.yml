@@ -1,0 +1,113 @@
+# Factory instance: the orchestrator, the private page and the egress proxy.
+# Spec: docs/specs/s1/DEPLOY-1.md.
+#
+# Start: docker compose up -d   (run in this directory; factory-gcp deploy runs it as project "factory")
+# Secret files: ./secrets/github-token and ./secrets/webhook-secret (mode 600), written
+#   from Secret Manager on the instance. Never put a secret value in this file or in an image.
+# Owner values: ./settings.local.json (mode 600), a copy of factory/config/settings.local.json.
+#   It is git-ignored. Never commit it.
+#
+# Public exposure: only the orchestrator's webhook port 8443 is reached from outside, and
+# only through Tailscale Funnel (`tailscale funnel 8443`). The page is reached only through
+# Tailscale Serve (`tailscale serve --https`). Neither is published to the internet.
+name: factory
+
+services:
+  orchestrator:
+    # Runs the orchestrator, which includes the webhook receiver. It is the only service that
+    # holds the bot token. The runner container is started by the orchestrator at run time,
+    # not by this file.
+    image: ghcr.io/sequeless/factory-orchestrator:${FACTORY_TAG:-latest}
+    restart: unless-stopped
+    stop_grace_period: 30s
+    environment:
+      FACTORY_LIVE: "1"
+      FACTORY_STATE_DIR: /var/lib/factory/state
+      FACTORY_WEBHOOK_PORT: "8443"
+      FACTORY_GITHUB_TOKEN_FILE: /run/secrets/github-token
+      FACTORY_WEBHOOK_SECRET_FILE: /run/secrets/webhook-secret
+      FACTORY_RUNNER_IMAGE: ghcr.io/sequeless/factory-runner:${FACTORY_TAG:-latest}
+      FACTORY_PROXY_URL: http://egress:8080
+    secrets:
+      - github-token
+      - webhook-secret
+    volumes:
+      # SQLite database: <state>/factory.db
+      - factory-data:/var/lib/factory/state
+      # STOP file: <state>/run/STOP. It is a separate volume, nested in the state directory.
+      - factory-control:/var/lib/factory/state/run
+      - ./settings.local.json:/app/config/settings.local.json:ro
+    ports:
+      # Loopback only. Tailscale Funnel forwards the public port 8443 here.
+      - "127.0.0.1:8443:8443"
+    # Default network: it reaches the GitHub API and the page. It is not on factory-runner-net.
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp
+
+  page:
+    # The private page, port 8088. It mounts the STOP volume and reads the queue from the
+    # orchestrator. It holds no bot token.
+    image: ghcr.io/sequeless/factory-page:${FACTORY_TAG:-latest}
+    restart: unless-stopped
+    environment:
+      FACTORY_STATE_DIR: /var/lib/factory/state
+    volumes:
+      - factory-control:/var/lib/factory/state/run
+      - ./settings.local.json:/app/config/settings.local.json:ro
+    ports:
+      # Loopback only. `tailscale serve --https` publishes it to the tailnet, not to the internet.
+      - "127.0.0.1:8088:8088"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp
+
+  egress:
+    # The egress proxy. It forwards only the model HTTP paths to the Ollama endpoint on the
+    # tailnet. It adds no key. It is the only other member of factory-runner-net, and the only
+    # member of factory-egress-net. It publishes no port.
+    image: ghcr.io/sequeless/factory-egress:${FACTORY_TAG:-latest}
+    restart: unless-stopped
+    expose:
+      - "8080"
+    volumes:
+      - ./settings.local.json:/app/config/settings.local.json:ro
+    networks:
+      - factory-runner-net
+      - factory-egress-net
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp
+
+networks:
+  # The runner joins this network only at run time. It has no route to the internet or to the host.
+  factory-runner-net:
+    name: factory-runner-net
+    internal: true
+  # Only egress joins this network. It is the path to the Ollama endpoint on the tailnet.
+  factory-egress-net:
+    name: factory-egress-net
+
+volumes:
+  factory-data:
+    name: factory-data
+  factory-control:
+    name: factory-control
+
+secrets:
+  github-token:
+    file: ./secrets/github-token
+  webhook-secret:
+    file: ./secrets/webhook-secret

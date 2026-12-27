@@ -1,0 +1,4 @@
+# Owner values and secret files that the compose project reads on the instance. Never commit them.
+settings.local.json
+secrets/
+.env

@@ -1,0 +1,229 @@
+#!/usr/bin/env bash
+# factory-gcp: create, inspect, deploy, stop and resume the factory instance.
+# Secrets reach the instance only through Secret Manager. A secret value is never
+# put in an argument, printed or logged. Bash 3.2 compatible (macOS /bin/bash).
+set -euo pipefail
+
+readonly SECRET_TAILSCALE="factory-tailscale-key"
+readonly SECRET_GITHUB="factory-github-token"
+readonly SECRET_WEBHOOK="factory-webhook-secret"
+readonly SA_ID="factory-runtime"
+readonly MACHINE_TYPE="e2-small"
+readonly IMAGE_FAMILY="debian-12"
+readonly IMAGE_PROJECT="debian-cloud"
+readonly REMOTE_DIR="/opt/factory"
+readonly DEFAULT_INSTANCE="factory-host"
+
+PROJECT="${FACTORY_GCP_PROJECT:-}"
+ZONE="${FACTORY_GCP_ZONE:-}"
+INSTANCE="${FACTORY_GCP_INSTANCE:-$DEFAULT_INSTANCE}"
+TS_KEY_FILE=""
+GH_TOKEN_FILE=""
+SUB=""
+STATE=""
+
+usage() {
+  cat <<'EOF'
+Usage: factory-gcp [--project P] [--zone Z] [--instance NAME] <subcommand> [flags]
+
+Subcommands:
+  up      Create the instance and the secrets if absent. Add a version from each
+          given file. Generate the webhook secret on first creation.
+          Flags: --tailscale-key-file F  --github-token-file F
+  status  Print the instance state: RUNNING, SUSPENDED, TERMINATED or NOT_FOUND.
+  deploy  Pull the latest image and run docker compose up -d on the instance.
+  stop    Suspend the instance. Does nothing if it is not running.
+  resume  Resume a suspended instance. Does nothing if it is running.
+
+Options:
+  --project P      GCP project. Default: FACTORY_GCP_PROJECT. No default value.
+  --zone Z         Compute zone. Default: FACTORY_GCP_ZONE. No default value.
+  --instance NAME  Instance name. Default: FACTORY_GCP_INSTANCE, else factory-host.
+  -h, --help       Print this usage and exit.
+
+Secret files must have mode 600. Secret values are never printed.
+EOF
+}
+
+die() { printf 'factory-gcp: %s\n' "$1" >&2; exit "${2:-1}"; }
+usage_error() { printf 'factory-gcp: %s\n\n' "$1" >&2; usage >&2; exit 2; }
+log() { printf '%s\n' "$1" >&2; }
+
+# has_name NAME LIST: true if NAME equals one line of LIST, as a short name or a resource path.
+has_name() {
+  local line
+  while IFS= read -r line; do
+    if [[ "${line##*/}" == "$1" ]]; then return 0; fi
+  done <<<"$2"
+  return 1
+}
+
+sa_email() { printf '%s@%s.iam.gserviceaccount.com\n' "$SA_ID" "$PROJECT"; }
+
+# check_secret_file FILE: exit 1 unless FILE is a readable regular file with mode 600.
+check_secret_file() {
+  local f="$1" mode
+  [[ -f "$f" ]] || die "secret file not found: $f"
+  [[ -r "$f" ]] || die "secret file not readable: $f"
+  mode="$(stat -c '%a' "$f" 2>/dev/null || stat -f '%Lp' "$f" 2>/dev/null || true)"
+  [[ "$mode" == "600" ]] || die "secret file must have mode 600 (it has ${mode:-unknown}): $f"
+}
+
+# read_instance_state: sets STATE to RUNNING, SUSPENDED, TERMINATED or NOT_FOUND.
+read_instance_state() {
+  local out
+  out="$(gcloud compute instances list --project="$PROJECT" --zones="$ZONE" \
+    --filter="name=$INSTANCE" --format='value(status)')"
+  STATE=""
+  if [[ -n "$out" ]]; then read -r STATE <<<"$out"; fi
+  STATE="${STATE:-NOT_FOUND}"
+}
+
+cmd_up() {
+  local sa list s
+  sa="$(sa_email)"
+
+  list="$(gcloud iam service-accounts list --project="$PROJECT" --format='value(email)')"
+  if has_name "$sa" "$list"; then
+    log "service account exists: $sa"
+  else
+    gcloud iam service-accounts create "$SA_ID" --project="$PROJECT" \
+      --display-name="Factory runtime"
+    log "created service account: $sa"
+  fi
+
+  list="$(gcloud secrets list --project="$PROJECT" --format='value(name)')"
+  if ! has_name "$SECRET_TAILSCALE" "$list"; then
+    gcloud secrets create "$SECRET_TAILSCALE" --project="$PROJECT" --replication-policy=automatic
+    log "created secret: $SECRET_TAILSCALE"
+  fi
+  if ! has_name "$SECRET_GITHUB" "$list"; then
+    gcloud secrets create "$SECRET_GITHUB" --project="$PROJECT" --replication-policy=automatic
+    log "created secret: $SECRET_GITHUB"
+  fi
+  if ! has_name "$SECRET_WEBHOOK" "$list"; then
+    # The value is generated here and piped on stdin. It is never printed or saved.
+    openssl rand -hex 32 | tr -d '\n' | gcloud secrets create "$SECRET_WEBHOOK" \
+      --project="$PROJECT" --replication-policy=automatic --data-file=-
+    log "created secret: $SECRET_WEBHOOK (value generated, not shown)"
+  fi
+
+  if [[ -n "$TS_KEY_FILE" ]]; then
+    gcloud secrets versions add "$SECRET_TAILSCALE" --project="$PROJECT" --data-file="$TS_KEY_FILE"
+    log "added a version of: $SECRET_TAILSCALE"
+  fi
+  if [[ -n "$GH_TOKEN_FILE" ]]; then
+    gcloud secrets versions add "$SECRET_GITHUB" --project="$PROJECT" --data-file="$GH_TOKEN_FILE"
+    log "added a version of: $SECRET_GITHUB"
+  fi
+
+  # Only the runtime service account reads the secrets.
+  for s in "$SECRET_TAILSCALE" "$SECRET_GITHUB" "$SECRET_WEBHOOK"; do
+    gcloud secrets add-iam-policy-binding "$s" --project="$PROJECT" \
+      --member="serviceAccount:$sa" --role="roles/secretmanager.secretAccessor" >/dev/null
+  done
+
+  read_instance_state
+  if [[ "$STATE" == NOT_FOUND ]]; then
+    # No external IP: the receiver is the only public part, and it runs elsewhere.
+    gcloud compute instances create "$INSTANCE" --project="$PROJECT" --zone="$ZONE" \
+      --machine-type="$MACHINE_TYPE" --image-family="$IMAGE_FAMILY" \
+      --image-project="$IMAGE_PROJECT" --no-address --service-account="$sa" \
+      --scopes=cloud-platform --metadata=enable-oslogin=TRUE
+    log "created instance: $INSTANCE"
+  else
+    log "instance exists: $INSTANCE ($STATE)"
+  fi
+  log "up: done"
+}
+
+cmd_status() {
+  read_instance_state
+  printf '%s\n' "$STATE"
+}
+
+cmd_deploy() {
+  read_instance_state
+  [[ "$STATE" == RUNNING ]] || die "instance $INSTANCE is $STATE; deploy needs a RUNNING instance."
+  gcloud compute ssh "$INSTANCE" --project="$PROJECT" --zone="$ZONE" --tunnel-through-iap \
+    --command="cd $REMOTE_DIR && docker compose -p factory pull && docker compose -p factory up -d"
+}
+
+cmd_stop() {
+  read_instance_state
+  if [[ "$STATE" == RUNNING ]]; then
+    gcloud compute instances suspend "$INSTANCE" --project="$PROJECT" --zone="$ZONE"
+    log "suspended: $INSTANCE"
+  else
+    log "instance $INSTANCE is $STATE; nothing to stop"
+  fi
+}
+
+cmd_resume() {
+  read_instance_state
+  case "$STATE" in
+    SUSPENDED)
+      gcloud compute instances resume "$INSTANCE" --project="$PROJECT" --zone="$ZONE"
+      log "resumed: $INSTANCE" ;;
+    RUNNING)
+      log "instance $INSTANCE is already RUNNING; nothing to resume" ;;
+    NOT_FOUND)
+      die "instance $INSTANCE not found. Run 'factory-gcp up' first." ;;
+    *)
+      die "instance $INSTANCE is $STATE; resume applies only to a SUSPENDED instance." ;;
+  esac
+}
+
+main() {
+  if (($# == 0)); then usage; exit 0; fi
+
+  while (($#)); do
+    case "$1" in
+      -h|--help)
+        usage; exit 0 ;;
+      --project|--zone|--instance|--tailscale-key-file|--github-token-file)
+        (($# >= 2)) || usage_error "$1 needs a value"
+        case "$1" in
+          --project) PROJECT="$2" ;;
+          --zone) ZONE="$2" ;;
+          --instance) INSTANCE="$2" ;;
+          --tailscale-key-file) TS_KEY_FILE="$2" ;;
+          --github-token-file) GH_TOKEN_FILE="$2" ;;
+        esac
+        shift 2 ;;
+      -*)
+        usage_error "unknown option: $1" ;;
+      *)
+        [[ -z "$SUB" ]] || usage_error "unexpected argument: $1"
+        SUB="$1"
+        shift ;;
+    esac
+  done
+
+  case "$SUB" in
+    "") usage_error "no subcommand given" ;;
+    up|status|deploy|stop|resume) ;;
+    *) usage_error "unknown subcommand: $SUB" ;;
+  esac
+  if [[ "$SUB" != up ]] && [[ -n "$TS_KEY_FILE$GH_TOKEN_FILE" ]]; then
+    usage_error "--tailscale-key-file and --github-token-file apply only to up"
+  fi
+  [[ -n "$PROJECT" ]] || usage_error "no project: give --project or set FACTORY_GCP_PROJECT"
+  [[ -n "$ZONE" ]] || usage_error "no zone: give --zone or set FACTORY_GCP_ZONE"
+
+  # Every check that can fail without gcloud runs before the first gcloud call.
+  if [[ "$SUB" == up ]]; then
+    [[ -z "$TS_KEY_FILE" ]] || check_secret_file "$TS_KEY_FILE"
+    [[ -z "$GH_TOKEN_FILE" ]] || check_secret_file "$GH_TOKEN_FILE"
+  fi
+
+  case "$SUB" in
+    up) cmd_up ;;
+    status) cmd_status ;;
+    deploy) cmd_deploy ;;
+    stop) cmd_stop ;;
+    resume) cmd_resume ;;
+  esac
+}
+
+main "$@"
