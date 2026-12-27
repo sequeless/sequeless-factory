@@ -33,6 +33,14 @@ services:
     entrypoint: ["socat"]
     command: ["TCP-LISTEN:11434,fork,reuseaddr", "TCP:host.docker.internal:11434"]
     network_mode: service:llm-proxy
+    # Not root, no capabilities, no privilege gain, no writable file system. Port 11434 needs no
+    # privilege, and the relay writes no file.
+    user: "65534:65534"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
     restart: unless-stopped
 
 volumes:
