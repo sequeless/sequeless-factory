@@ -51,7 +51,7 @@ function ports(
     async sendProbe(checkId: string): Promise<ProbeResult> {
       recorder.sent.push(checkId);
       if (failing.includes(checkId)) throw new Error("probe branch refused");
-      return results[checkId];
+      return results[checkId]!;
     },
     async alert(text: string): Promise<void> {
       recorder.alerts.push(text);
@@ -130,9 +130,10 @@ describe("probePassed", () => {
 
 describe("createProbeRunner.runOnce", () => {
   it("runs one probe per required id when the gate is ok, and reacts to nothing", async () => {
-    const d = deps();
+    const gate = fakeGate(okVerdict());
+    const d = deps({ gate });
     const out = await createProbeRunner(d).runOnce();
-    expect(d.gate.calls).toBe(1);
+    expect(gate.calls).toBe(1);
     expect(d.recorder.sent).toEqual(REQUIRED);
     expect(d.recorder.alerts).toEqual([]);
     expect(d.recorder.stops).toEqual([]);
@@ -147,7 +148,7 @@ describe("createProbeRunner.runOnce", () => {
     const out = await createProbeRunner(d).runOnce();
     expect(out.reacted).toBe(true);
     expect(p.recorder.alerts).toHaveLength(1);
-    expect(p.recorder.alerts[0].length).toBeGreaterThan(0);
+    expect(p.recorder.alerts[0]!.length).toBeGreaterThan(0);
     expect(p.recorder.stops).toEqual(p.recorder.alerts);
     expect(p.recorder.sent).toEqual(REQUIRED);
   });
