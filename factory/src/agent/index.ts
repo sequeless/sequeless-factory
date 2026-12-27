@@ -53,7 +53,7 @@ export function createOpencodeAgent(deps: OpencodeAgentDeps): Agent {
     },
 
     async killAll() {
-      for (const stop of [...inflight]) stop(killed());
+      for (const stop of inflight) stop(killed());
       await docker.killAllRunners();
     },
   };

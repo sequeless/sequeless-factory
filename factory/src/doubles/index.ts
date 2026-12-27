@@ -243,7 +243,7 @@ export function createFakeAgent(
     },
 
     async killAll() {
-      for (const release of [...inflight]) release({ outcome: "killed", files: [], log: "" });
+      for (const release of inflight) release({ outcome: "killed", files: [], log: "" });
     },
   };
 }

@@ -74,7 +74,10 @@ export const execFileRunner: ProcessRunner = (args, o) =>
       { encoding: "utf8", maxBuffer: MAX_STDOUT_BYTES, windowsHide: true, signal: o.signal },
       (error, stdout) => {
         if (timer !== undefined) clearTimeout(timer);
-        const exitCode = error === null ? 0 : typeof error.code === "number" ? error.code : null;
+        let exitCode: number | null = 0;
+        if (error !== null) {
+          exitCode = typeof error.code === "number" ? error.code : null;
+        }
         resolve({ exitCode, stdout, timedOut, killed: o.signal.aborted });
       },
     );
@@ -120,7 +123,7 @@ export function createDockerClient(run: ProcessRunner): DockerClient {
     kill,
 
     async killAllRunners() {
-      for (const ctl of [...inflight]) ctl.abort();
+      for (const ctl of inflight) ctl.abort();
       const ps = await control(buildListRunnersArgv());
       if (ps.exitCode !== 0 || ps.timedOut) throw new Error("docker ps of the runner containers failed");
       const failed: string[] = [];
