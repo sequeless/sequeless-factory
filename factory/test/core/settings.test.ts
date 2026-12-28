@@ -14,6 +14,7 @@ const DEFAULTS = {
   attempts: 1,
   runTimeoutMin: 60,
   model: "qwen-agent:latest",
+  mode: "gcp",
 };
 const OWNER = {
   ownerLogin: "owner",
@@ -28,7 +29,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = join(here, "..", "..", "..");
 
 describe("committed files", () => {
-  it("settings.json holds exactly the eight defaults and no owner value", () => {
+  it("settings.json holds exactly the nine defaults and no owner value", () => {
     const raw = JSON.parse(readFileSync(join(repoRoot, "factory/config/settings.json"), "utf8"));
     expect(raw).toEqual(DEFAULTS);
   });

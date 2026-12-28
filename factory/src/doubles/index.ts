@@ -7,6 +7,7 @@ import type {
   Egress,
   EgressRequest,
   EgressResponse,
+  FactoryPullRequest,
   FileChange,
   Intake,
   IntakeEvent,
@@ -140,6 +141,8 @@ export type FakeTracker = Tracker & {
   readyUps: number[];
   /** Each enableAutoMerge call, by PR number, in order. */
   autoMerges: number[];
+  /** What listFactoryPullRequests returns (copies). Empty by default. */
+  factoryPullRequests: FactoryPullRequest[];
 };
 
 export function createFakeTracker(seed: { issues?: Issue[]; comments?: Comment[] } = {}): FakeTracker {
@@ -154,6 +157,7 @@ export function createFakeTracker(seed: { issues?: Issue[]; comments?: Comment[]
   const pushes: FakeTracker["pushes"] = [];
   const readyUps: number[] = [];
   const autoMerges: number[] = [];
+  const factoryPullRequests: FactoryPullRequest[] = [];
   let queue: QueueEntry[] = [];
   // Issues and PRs share one number space, as on GitHub.
   let nextNumber = Math.max(0, ...issues.map((i) => i.number)) + 1;
@@ -166,6 +170,7 @@ export function createFakeTracker(seed: { issues?: Issue[]; comments?: Comment[]
     pushes,
     readyUps,
     autoMerges,
+    factoryPullRequests,
 
     async listOpenIssues(repo) {
       return issues.filter((i) => i.open && i.repo === repo).map(clone);
@@ -173,6 +178,11 @@ export function createFakeTracker(seed: { issues?: Issue[]; comments?: Comment[]
 
     async listComments(repo) {
       return seeded.filter((c) => c.repo === repo).map(clone);
+    },
+
+    // The list is not keyed by repository: the fake holds the PRs of one target repo.
+    async listFactoryPullRequests() {
+      return factoryPullRequests.map(clone);
     },
 
     async createSubIssues(parent, drafts) {

@@ -1,5 +1,5 @@
 import type { ItemState } from "../core/states";
-import type { Comment, FileChange, Issue, QueueEntry, Tracker } from "../ports";
+import type { CiResult, Comment, FactoryPullRequest, FileChange, Issue, QueueEntry, Tracker } from "../ports";
 import type { GitHubClient, RestRequest } from "./client";
 import { ProjectWriteRefused, TrackerError } from "./errors";
 
@@ -21,6 +21,11 @@ const PER_PAGE = 100;
 const KEY_PATTERN = /^[A-Za-z0-9._-]+$/;
 const ITEM_PATTERN = /^([\w.-]+\/[\w.-]+)#([1-9]\d*)$/;
 const PIN_TEXT = "pinned";
+/** The head branch of every factory PR starts with this prefix. */
+const FACTORY_BRANCH = "factory/";
+const SPEC_DIR = "docs/specs/";
+/** Check-run conclusions that make a PR's CI a failure. */
+const FAILING_CONCLUSIONS = new Set(["failure", "cancelled", "timed_out", "action_required"]);
 /** The marker that createSubIssues appends to each body. It is removed from the returned body. */
 const markerFor = (key: string): string => `<!-- factory:key=${key} -->`;
 const TRAILING_MARKER = /\n\n<!-- factory:key=[A-Za-z0-9._-]+ -->\s*$/;
@@ -99,6 +104,26 @@ interface GhProject {
 }
 interface GhProjectData {
   organization: { projectV2: GhProject | null } | null;
+}
+/** A row of the pull list. The list gives `merged_at`; `merged` is accepted too. Either one means merged. */
+interface GhPullRow {
+  number: number;
+  state: string;
+  merged?: boolean;
+  merged_at?: string | null;
+  head: { ref: string; sha: string };
+}
+interface GhCheckRuns {
+  check_runs: { status: string; conclusion: string | null }[];
+}
+interface GhPullFile {
+  filename: string;
+  status: string;
+  sha: string;
+}
+interface GhBlob {
+  content: string;
+  encoding: string;
 }
 
 interface ProjectItem {
@@ -183,6 +208,20 @@ function firstMessage(errors: { message: string }[] | undefined): string {
   return errors?.[0]?.message ?? "no message";
 }
 
+/** The rows of a list response. Any other shape is a TrackerError. */
+function asList<T>(data: unknown, what: string): T[] {
+  if (!Array.isArray(data)) throw new TrackerError(`${what} did not return a list`);
+  return data as T[];
+}
+
+/** The CI result of a head commit. A failure wins over a run still going. */
+function ciOf(runs: GhCheckRuns["check_runs"]): CiResult {
+  if (runs.some((r) => r.conclusion !== null && FAILING_CONCLUSIONS.has(r.conclusion))) return "failure";
+  if (runs.some((r) => r.status === "queued" || r.status === "in_progress")) return "pending";
+  if (runs.length === 0) return "unknown";
+  return "success";
+}
+
 export function createTracker(o: TrackerOptions): Tracker {
   const { client, org, projectNumber, botId, targetRepo } = o;
 
@@ -244,6 +283,13 @@ export function createTracker(o: TrackerOptions): Tracker {
   async function defaultBranch(repo: string): Promise<string> {
     const info = (await call({ method: "GET", path: `/repos/${repo}` })) as { default_branch: string };
     return info.default_branch;
+  }
+
+  /** The text of a blob. GitHub sends the content in base64. */
+  async function readBlob(repo: string, sha: string): Promise<string> {
+    const blob = (await call({ method: "GET", path: `/repos/${repo}/git/blobs/${sha}` })) as GhBlob;
+    if (blob.encoding !== "base64") throw new TrackerError(`blob ${sha} of ${repo} is not base64`);
+    return Buffer.from(blob.content, "base64").toString("utf8");
   }
 
   // ---- GraphQL ----------------------------------------------------------
@@ -356,6 +402,42 @@ export function createTracker(o: TrackerOptions): Tracker {
           body: c.body ?? "",
         }),
       );
+    },
+
+    // One page of 100 PRs, newest first, and one page of 100 check runs and files per PR.
+    async listFactoryPullRequests(repo) {
+      const rows = asList<GhPullRow>(
+        await call({ method: "GET", path: `/repos/${repo}/pulls`, query: { state: "all", per_page: PER_PAGE } }),
+        `GET pulls for ${repo}`,
+      );
+      const out: FactoryPullRequest[] = [];
+      for (const row of rows) {
+        if (!row.head.ref.startsWith(FACTORY_BRANCH)) continue;
+
+        const runs = (await call({
+          method: "GET",
+          path: `/repos/${repo}/commits/${row.head.sha}/check-runs`,
+          query: { per_page: PER_PAGE },
+        })) as GhCheckRuns;
+        const files = asList<GhPullFile>(
+          await call({ method: "GET", path: `/repos/${repo}/pulls/${row.number}/files`, query: { per_page: PER_PAGE } }),
+          `GET files of PR #${row.number}`,
+        );
+        const specFiles: FileChange[] = [];
+        for (const f of files) {
+          if (f.status === "removed" || !f.filename.startsWith(SPEC_DIR)) continue;
+          specFiles.push({ path: f.filename, content: await readBlob(repo, f.sha) });
+        }
+
+        out.push({
+          number: row.number,
+          state: row.state === "closed" ? "closed" : "open",
+          merged: row.merged === true || typeof row.merged_at === "string",
+          ci: ciOf(runs.check_runs),
+          specFiles,
+        });
+      }
+      return out;
     },
 
     async createSubIssues(parent, drafts) {

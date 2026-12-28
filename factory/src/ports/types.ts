@@ -46,6 +46,19 @@ export interface FileChange {
   content: string;
 }
 
+/** The CI result of a PR's head commit. `unknown` means the commit has no check runs. */
+export type CiResult = "success" | "failure" | "pending" | "unknown";
+
+/** A factory PR (head branch `factory/*`), as the manual fetch reads it. */
+export interface FactoryPullRequest {
+  number: number;
+  state: "open" | "closed";
+  merged: boolean;
+  ci: CiResult;
+  /** The `docs/specs/` files at the PR head. Removed files are not included. */
+  specFiles: readonly FileChange[];
+}
+
 export type IntakeEventKind = "issue_opened" | "issue_edited" | "issue_comment";
 
 export interface IntakeEvent {

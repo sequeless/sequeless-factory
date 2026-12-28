@@ -32,6 +32,7 @@ const base: LiveSettings = {
   attempts: 1,
   runTimeoutMin: 60,
   model: "qwen-agent:latest",
+  mode: "gcp",
   ownerLogin: OWNER_LOGIN,
   authorIds: [OWNER],
   botId: BOT,
@@ -1151,5 +1152,129 @@ describe("S3: build half", () => {
       result: "reverted",
       autoMergeEnabled: false,
     });
+  });
+});
+
+// ---------- S4: local mode ----------
+
+const localPr = (over: Partial<{ number: number; state: "open" | "closed"; merged: boolean; ci: "success" | "failure" | "pending" | "unknown"; specFiles: FileChange[] }> = {}) => ({
+  number: 99,
+  state: "open" as const,
+  merged: false,
+  ci: "success" as const,
+  specFiles: [] as FileChange[],
+  ...over,
+});
+
+async function walkToReady(store: ReturnType<typeof createMemoryStore>, id = "sequeless/sequeless-home#7") {
+  await store.create({
+    id,
+    issueRepo: REPO,
+    issueNumber: 7,
+    parentNumber: 1,
+    title: "task 1",
+    body: "",
+    targetRepo: TARGET,
+    state: "queued",
+    attempts: 0,
+    pinned: false,
+    prNumber: null,
+  });
+  await store.transition(id, "spec");
+  await store.transition(id, "queued_for_build", { prNumber: 99 });
+  await store.transition(id, "build");
+  await store.transition(id, "gates");
+  await store.transition(id, "ready");
+  return id;
+}
+
+describe("S4: local mode", () => {
+  it("starts without the intake, and stop still resolves", async () => {
+    const env = setup({ settings: { mode: "local" }, issues: [] });
+    await env.orch.start();
+    await expect(env.intake.emit(opened(issue(1)))).rejects.toThrow("intake is not running");
+    await env.orch.stop();
+  });
+
+  it("fetchNow throws in gcp mode", async () => {
+    const env = await startedEnv({ issues: [] });
+    await expect(env.orch.fetchNow()).rejects.toThrow(/local/);
+  });
+
+  it("fetchNow enqueues a new issue once and reports the counts", async () => {
+    const env = setup({ settings: { mode: "local" }, issues: [issue(1, { body: tasks(1) })], stopped: true });
+    await env.orch.start();
+    expect(await env.orch.fetchNow()).toBe("fetched: 1 events, 0 merged, 0 blocked, 0 restored");
+    expect((await env.store.list())).toHaveLength(1);
+    expect(await env.orch.fetchNow()).toBe("fetched: 0 events, 0 merged, 0 blocked, 0 restored");
+  });
+
+  it("reconcile runs the fetch without the intake", async () => {
+    const env = setup({ settings: { mode: "local" }, issues: [issue(1, { body: tasks(1) })], stopped: true });
+    await env.orch.start();
+    await env.orch.reconcile();
+    await env.orch.idle();
+    expect((await env.store.list())).toHaveLength(1);
+    expect(await env.store.pendingEvents()).toEqual([]);
+  });
+
+  it("fetchNow merges a ready item whose PR merged and records the merge", async () => {
+    const env = setup({ settings: { mode: "local" }, issues: [] });
+    const id = await walkToReady(env.store);
+    env.tracker.factoryPullRequests.push(localPr({ state: "closed", merged: true }));
+    await env.orch.start();
+
+    expect(await env.orch.fetchNow()).toBe("fetched: 0 events, 1 merged, 0 blocked, 0 restored");
+    expect((await env.store.get(id))!.state).toBe("merged");
+    expect(env.orch.merges()).toEqual([{ itemId: id, prNumber: 99, result: "merged", autoMergeEnabled: true }]);
+    expect(env.tracker.states.get(id)).toBe("merged");
+  });
+
+  it("fetchNow blocks a ready item whose PR was closed unmerged, with one comment", async () => {
+    const env = setup({ settings: { mode: "local" }, issues: [] });
+    const id = await walkToReady(env.store);
+    env.tracker.factoryPullRequests.push(localPr({ state: "closed" }));
+    await env.orch.start();
+
+    expect(await env.orch.fetchNow()).toBe("fetched: 0 events, 0 merged, 1 blocked, 0 restored");
+    expect((await env.store.get(id))!.state).toBe("blocked");
+    expect(env.tracker.comments).toHaveLength(1);
+    expect(env.tracker.comments[0]).toMatchObject({ repo: REPO, issueNumber: 7 });
+    expect(env.tracker.states.get(id)).toBe("blocked");
+  });
+
+  it("fetchNow restores spec files, so a build continues after a restart", async () => {
+    const env = setupBuild({
+      settings: { mode: "local" },
+      issues: [],
+      script: () => okResult(codeFiles()),
+      reviewer: passingReviewer,
+      cleanRun: cleanPassWhenCodePresent,
+      stopped: true,
+    });
+    await seedQueuedForBuild(env.store);
+    // The earlier process opened the draft PR. The fake records it, as the real tracker finds it by branch.
+    await env.tracker.openDraftPr({
+      itemId: "sequeless/sequeless-home#7",
+      targetRepo: TARGET,
+      branch: "factory/sequeless-sequeless-home-7",
+      title: "spec: task 1",
+      body: "spec",
+      files: goodFiles(),
+    });
+    env.tracker.factoryPullRequests.push(localPr({ ci: "pending", specFiles: goodFiles() }));
+    await env.orch.start();
+
+    expect(await env.orch.fetchNow()).toBe("fetched: 0 events, 0 merged, 0 blocked, 1 restored");
+
+    env.flag.stopped = false;
+    await env.orch.reconcile();
+    await env.orch.idle();
+
+    const item = (await env.store.get("sequeless/sequeless-home#7"))!;
+    expect(item.state).toBe("ready");
+    expect(env.agent.tasks).toHaveLength(1);
+    expect(env.agent.tasks[0]!.prompt).toContain("# Spec demo");
+    expect(env.tracker.readyUps).toEqual([99]);
   });
 });

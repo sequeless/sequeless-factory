@@ -6,6 +6,7 @@ import { checkCodeCommit } from "../code/rules";
 import type { CleanRunResult } from "../container/clean";
 import type { LiveSettings } from "../core/settings";
 import { usesSlot, type ItemState } from "../core/states";
+import { createFetch } from "../intake/fetch";
 import { createPoller } from "../intake/poll";
 import { commentHasEffect, evaluate, rulesFromSettings, type IntakeRules } from "../intake/rules";
 import { detectOwnerMoves } from "../order/pins";
@@ -57,12 +58,20 @@ export interface OrchestratorDeps {
 }
 
 export interface Orchestrator {
-  /** Recovers, processes the durable queue, starts the intake and the hourly timer, then schedules. */
+  /**
+   * Recovers, processes the durable queue, starts the intake and the hourly timer, then schedules. In local mode
+   * it starts neither the intake nor the timer.
+   */
   start(): Promise<void>;
-  /** Stops the intake and the hourly timer only. */
+  /** Stops the intake and the hourly timer only. The intake is stopped only when start() started it. */
   stop(): Promise<void>;
-  /** Compares GitHub with SQLite once, then processes the queue and schedules. Does not wait for runs. */
+  /**
+   * Compares GitHub with SQLite once, then processes the queue and schedules. Does not wait for runs. In local mode
+   * the comparison is the fetch (FETCH-1).
+   */
   reconcile(): Promise<void>;
+  /** Local mode only: the fetch under the lock. Returns one line with its counts. Throws in gcp mode. */
+  fetchNow(): Promise<string>;
   /** Resolves when no event is pending (except failed ones), no run is in flight, and nothing can start. */
   idle(): Promise<void>;
   /** The items in queue order, with `pinned` from the queue entries. */
@@ -93,6 +102,7 @@ const FAIL_TEXT: Record<FailReason, string> = {
 
 const CI_TEXT = "the spec was not accepted";
 const GATES_TEXT = "the PR could not be marked ready, or auto-merge could not be turned on";
+const CLOSED_TEXT = "the draft PR was closed without a merge";
 const ORDER_REFUSED_TEXT =
   "Factory: the queue could not be written to the Project. The order is kept in the factory and is written again at the next comparison.";
 
@@ -105,6 +115,8 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
   const poller = createPoller({ tracker, store, rules, intervalMs: interval, onError: report });
   const cleanRun = deps.cleanRun;
   const reviewer: Reviewer = deps.reviewer ?? { review: async () => ({ verdict: "pass", notes: "" }) };
+  /** Local mode: no receiver and no hourly comparison. GitHub is read by the fetch, when the owner asks. */
+  const local = settings.mode === "local";
 
   /** Events that failed since the last reconcile or start. They are tried again then, not sooner. */
   const failed = new Set<string>();
@@ -113,6 +125,8 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
   /** Set when a run came back unreachable. Only an event, a reconcile or a start clears it. */
   let hold = false;
   let started = false;
+  /** Set when start() started the intake. stop() stops the intake only then. */
+  let intakeStarted = false;
   let timer: ReturnType<typeof setInterval> | undefined;
   /** The ids in the order that the bot last wrote to the Project. Unset until the first successful write. */
   let published: readonly string[] | undefined;
@@ -122,6 +136,21 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
   const sendBacks = new Map<string, number>();
   /** The merges and reverts, in the order they were made. From this process. */
   const mergeRecords: MergeRecord[] = [];
+  /**
+   * The local fetch (FETCH-1). Its callbacks run inside the pass that calls them, under the lock, so they call the
+   * inner functions and never `serial`.
+   */
+  const localFetch = createFetch({
+    tracker,
+    store,
+    rules,
+    targetRepo: settings.targetRepo,
+    onMerged: finishMerged,
+    onBlocked: finishBlocked,
+    onSpecRestored: (itemId, files) => {
+      specFilesOf.set(itemId, files);
+    },
+  });
 
   let chain: Promise<void> = Promise.resolve();
   /** Runs `task` after every pass before it. A failure is returned to the caller, not to the chain. */
@@ -553,16 +582,27 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
 
   // ---------- merges ----------
 
+  /** A ready item was merged. The caller holds the lock. */
+  async function finishMerged(itemId: string): Promise<void> {
+    const item = await store.get(itemId);
+    if (item === undefined || item.prNumber === null) throw new Error(`no PR to merge for ${itemId}`);
+    // Only a ready item reaches this, and readyUp turned auto-merge on for it.
+    const record = recordMerged(itemId, item.prNumber, shouldEnableAutoMerge(item.state));
+    await store.transition(itemId, "merged");
+    await setStateSafe(itemId, "merged");
+    mergeRecords.push(record);
+  }
+
+  /** A ready item's PR was closed unmerged: `ready -> blocked`, with one comment. The caller holds the lock. */
+  async function finishBlocked(item: WorkItem): Promise<void> {
+    await store.transition(item.id, "blocked");
+    await setStateSafe(item.id, "blocked");
+    forget(item.id);
+    await commentBlocked(item, CLOSED_TEXT);
+  }
+
   async function handleMerged(itemId: string): Promise<void> {
-    await serial(async () => {
-      const item = await store.get(itemId);
-      if (item === undefined || item.prNumber === null) throw new Error(`no PR to merge for ${itemId}`);
-      // Only a ready item reaches this, and readyUp turned auto-merge on for it.
-      const record = recordMerged(itemId, item.prNumber, shouldEnableAutoMerge(item.state));
-      await store.transition(itemId, "merged");
-      await setStateSafe(itemId, "merged");
-      mergeRecords.push(record);
-    });
+    await serial(() => finishMerged(itemId));
   }
 
   async function handleReverted(itemId: string): Promise<void> {
@@ -575,14 +615,35 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
 
   // ---------- reconcile, start, idle ----------
 
-  async function reconcileNow(): Promise<void> {
-    failed.clear();
-    hold = false;
-    await poller.reconcile();
+  /** The tail of a comparison: the order, each state to the Project, the pending events, then the schedule. */
+  async function settle(): Promise<void> {
     await writeOrder();
     for (const it of await store.list()) await setStateSafe(it.id, it.state);
     await passEvents();
     await schedule();
+  }
+
+  /** Gcp mode reads GitHub with the poller. Local mode reads it with the fetch. Callers hold the lock. */
+  async function reconcileNow(): Promise<void> {
+    failed.clear();
+    hold = false;
+    if (local) await localFetch.fetch();
+    else await poller.reconcile();
+    await settle();
+  }
+
+  /** Local mode only: the same pass as reconcile, under the lock, with the fetch's counts in one line. */
+  async function fetchNow(): Promise<string> {
+    if (!local) throw new Error("fetchNow runs only in local mode: gcp mode reads GitHub through the poller");
+    let line = "";
+    await serial(async () => {
+      failed.clear();
+      hold = false;
+      const { eventsAdded, merged, blocked, restored } = await localFetch.fetch();
+      await settle();
+      line = `fetched: ${eventsAdded} events, ${merged.length} merged, ${blocked.length} blocked, ${restored.length} restored`;
+    });
+    return line;
   }
 
   async function start(): Promise<void> {
@@ -600,10 +661,14 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
         await setStateSafe(it.id, back);
       }
       await passEvents();
-      await intake.start(onEvent);
-      timer = setInterval(() => {
-        reconcile().catch(report);
-      }, interval);
+      // Local mode has no receiver and no hourly comparison. The owner starts each fetch.
+      if (!local) {
+        await intake.start(onEvent);
+        intakeStarted = true;
+        timer = setInterval(() => {
+          reconcile().catch(report);
+        }, interval);
+      }
       await schedule();
     });
   }
@@ -611,7 +676,10 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
   async function stop(): Promise<void> {
     if (timer !== undefined) clearInterval(timer);
     timer = undefined;
-    await intake.stop();
+    if (intakeStarted) {
+      intakeStarted = false;
+      await intake.stop();
+    }
   }
 
   function reconcile(): Promise<void> {
@@ -647,6 +715,7 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
     start,
     stop,
     reconcile,
+    fetchNow,
     idle,
     items,
     handleMerged,

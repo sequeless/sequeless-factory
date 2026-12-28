@@ -29,7 +29,16 @@ type FakeIssue = {
   state: "open" | "closed";
   pull_request?: object;
 };
-type FakePull = { number: number; head: string; body: RestReq["body"]; html_url: string };
+type FakePull = {
+  number: number;
+  head: string;
+  body: RestReq["body"];
+  html_url: string;
+  repo?: string;
+  state?: "open" | "closed";
+  merged?: boolean;
+  sha?: string;
+};
 
 function createFakeGitHub(opts: { missingPinnedField?: boolean } = {}) {
   const issues = new Map<string, FakeIssue>(); // `${repo}#${n}`
@@ -39,6 +48,9 @@ function createFakeGitHub(opts: { missingPinnedField?: boolean } = {}) {
   const trees: { path: string; content: string }[][] = [];
   const commits: { message: string; tree: number; parents: string[]; sha: string }[] = [];
   const pulls: FakePull[] = [];
+  const checkRuns = new Map<string, { status: string; conclusion: string | null }[]>(); // head sha -> runs
+  const prFiles = new Map<number, { filename: string; status: string; sha: string }[]>(); // PR number -> files
+  const blobs = new Map<string, string>(); // blob sha -> raw text
   const restLog: RestReq[] = [];
   const gqlLog: { query: string; variables: Record<string, unknown> }[] = [];
   const project: { id: string; issue: string | null; pinned: string | null; state: string | null }[] = [];
@@ -172,17 +184,52 @@ function createFakeGitHub(opts: { missingPinnedField?: boolean } = {}) {
     }
     if ((m = path.match(/^\/repos\/([^/]+\/[^/]+)\/pulls$/))) {
       if (req.method === "GET") {
-        const head = String(q.head ?? "");
-        const hit = pulls.filter((p) => p.head === head.replace(/^[^:]*:/, ""));
-        return ok(200, hit.map((p) => ({ number: p.number, html_url: p.html_url, draft: true })));
+        if (q.head !== undefined) {
+          const head = String(q.head);
+          const hit = pulls.filter((p) => p.head === head.replace(/^[^:]*:/, ""));
+          return ok(200, hit.map((p) => ({ number: p.number, html_url: p.html_url, draft: true })));
+        }
+        const all = pulls
+          .filter((p) => p.repo === m![1])
+          .map((p) => ({
+            number: p.number,
+            html_url: p.html_url,
+            draft: true,
+            state: p.state ?? "open",
+            merged: p.merged ?? false,
+            head: { ref: p.head, sha: p.sha ?? `sha-${p.number}` },
+          }));
+        return ok(200, page(all, q));
       }
       if (req.method === "POST") {
         const number = nextNumber();
         const head = String(body.head).replace(/^[^:]*:/, "");
-        const p: FakePull = { number, head, body, html_url: `https://github.com/${m[1]}/pull/${number}` };
+        const p: FakePull = {
+          number,
+          head,
+          body,
+          html_url: `https://github.com/${m[1]}/pull/${number}`,
+          repo: m[1]!,
+          state: "open",
+          merged: false,
+          sha: `sha-${number}`,
+        };
         pulls.push(p);
         return ok(201, { number, html_url: p.html_url, draft: body.draft });
       }
+    }
+    if ((m = path.match(/^\/repos\/([^/]+\/[^/]+)\/commits\/([^/]+)\/check-runs$/)) && req.method === "GET") {
+      const runs = checkRuns.get(decodeURIComponent(m[2]!)) ?? [];
+      return ok(200, { total_count: runs.length, check_runs: runs });
+    }
+    if ((m = path.match(/^\/repos\/([^/]+\/[^/]+)\/pulls\/(\d+)\/files$/)) && req.method === "GET") {
+      return ok(200, page(prFiles.get(Number(m[2])) ?? [], q));
+    }
+    if ((m = path.match(/^\/repos\/([^/]+\/[^/]+)\/git\/blobs\/([^/]+)$/)) && req.method === "GET") {
+      const text = blobs.get(decodeURIComponent(m[2]!));
+      return text === undefined
+        ? notFound()
+        : ok(200, { content: Buffer.from(text, "utf8").toString("base64"), encoding: "base64" });
     }
     throw new Error(`fake GitHub: unhandled ${req.method} ${req.path}`);
   }
@@ -290,6 +337,9 @@ function createFakeGitHub(opts: { missingPinnedField?: boolean } = {}) {
     trees,
     commits,
     pulls,
+    checkRuns,
+    prFiles,
+    blobs,
     restLog,
     gqlLog,
     restWrites: () => restLog.filter((r) => r.method !== "GET"),
@@ -647,8 +697,92 @@ describe("openDraftPr", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Issues and comments
+// listFactoryPullRequests (FETCH-1)
 // ---------------------------------------------------------------------------
+describe("listFactoryPullRequests", () => {
+  function seedPr(over: Partial<FakePull> = {}): FakePull {
+    const p: FakePull = {
+      number: 201,
+      head: "factory/spec-1",
+      body: {},
+      html_url: `https://github.com/${TARGET}/pull/201`,
+      repo: TARGET,
+      state: "open",
+      merged: false,
+      sha: "head-sha",
+      ...over,
+    };
+    fake.pulls.push(p);
+    return p;
+  }
+
+  it("lists only factory-branch PRs, with state, merged and CI from the check runs", async () => {
+    seedPr({ number: 201, head: "factory/spec-1", sha: "sha-201" });
+    seedPr({ number: 202, head: "feature/human", sha: "sha-202" });
+    fake.checkRuns.set("sha-201", [
+      { status: "completed", conclusion: "success" },
+      { status: "completed", conclusion: "neutral" },
+    ]);
+
+    const out = await make(fake).listFactoryPullRequests(TARGET);
+
+    expect(out).toEqual([
+      { number: 201, state: "open", merged: false, ci: "success", specFiles: [] },
+    ]);
+  });
+
+  it("reports a merged, closed PR", async () => {
+    seedPr({ number: 201, state: "closed", merged: true });
+    fake.checkRuns.set("head-sha", [{ status: "completed", conclusion: "success" }]);
+
+    expect(await make(fake).listFactoryPullRequests(TARGET)).toEqual([
+      { number: 201, state: "closed", merged: true, ci: "success", specFiles: [] },
+    ]);
+  });
+
+  it.each([
+    ["failure", [{ status: "completed", conclusion: "failure" }], "failure"],
+    ["cancelled beats pending", [{ status: "in_progress", conclusion: null }, { status: "completed", conclusion: "cancelled" }], "failure"],
+    ["pending", [{ status: "queued", conclusion: null }], "pending"],
+    ["in progress", [{ status: "in_progress", conclusion: null }], "pending"],
+    ["no runs", [], "unknown"],
+    ["skipped only", [{ status: "completed", conclusion: "skipped" }], "success"],
+  ] as const)("maps check runs to %s", async (_name, runs, ci) => {
+    seedPr({ number: 201 });
+    fake.checkRuns.set("head-sha", [...runs]);
+    expect((await make(fake).listFactoryPullRequests(TARGET))[0]!.ci).toBe(ci);
+  });
+
+  it("reads spec files from blobs, skipping removed files and non-spec paths", async () => {
+    seedPr({ number: 201 });
+    fake.prFiles.set(201, [
+      { filename: "docs/specs/x/README.md", status: "added", sha: "blob-readme" },
+      { filename: "src/main/java/App.java", status: "added", sha: "blob-code" },
+      { filename: "docs/specs/x/old.md", status: "removed", sha: "blob-old" },
+      { filename: "docs/specs/y/README.md", status: "modified", sha: "blob-y" },
+    ]);
+    fake.blobs.set("blob-readme", "# x");
+    fake.blobs.set("blob-y", "# y");
+
+    expect((await make(fake).listFactoryPullRequests(TARGET))[0]!.specFiles).toEqual([
+      { path: "docs/specs/x/README.md", content: "# x" },
+      { path: "docs/specs/y/README.md", content: "# y" },
+    ]);
+  });
+
+  it("throws TrackerError when a spec blob cannot be read", async () => {
+    seedPr({ number: 201 });
+    fake.prFiles.set(201, [{ filename: "docs/specs/x/README.md", status: "added", sha: "missing" }]);
+
+    await expect(make(fake).listFactoryPullRequests(TARGET)).rejects.toBeInstanceOf(TrackerError);
+  });
+
+  it("lists no PRs for a repository with none", async () => {
+    seedPr({ number: 201 });
+    expect(await make(fake).listFactoryPullRequests("sequeless/other")).toEqual([]);
+  });
+});
+
 describe("listOpenIssues, listComments and comment", () => {
   it("lists only open issues of the repository, in all pages, without pull requests", async () => {
     for (let n = 2; n <= 151; n++) fake.seedIssue(HOME, n, { labels: [{ name: "factory" }] });

@@ -6,5 +6,6 @@
   "slots": 1,
   "attempts": 1,
   "runTimeoutMin": 60,
-  "model": "qwen-agent:latest"
+  "model": "qwen-agent:latest",
+  "mode": "gcp"
 }

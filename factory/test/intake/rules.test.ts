@@ -152,6 +152,7 @@ describe("rulesFromSettings", () => {
       attempts: 1,
       runTimeoutMin: 60,
       model: "qwen-agent:latest",
+      mode: "gcp",
       ownerLogin: "owner",
       authorIds: [OWNER, 5],
       botId: BOT,
