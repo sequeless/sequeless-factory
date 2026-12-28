@@ -3,22 +3,23 @@
 //
 // Environment (live path):
 //   FACTORY_GITHUB_TOKEN_FILE      the bot token, in a file with mode 600
-//   FACTORY_WEBHOOK_SECRET_FILE    the webhook secret, in a file with mode 600
+//   FACTORY_WEBHOOK_SECRET_FILE    the webhook secret, in a file with mode 600 (gcp mode only)
 //   FACTORY_RUNNER_IMAGE           the runner image (AGENT-1)
 //   FACTORY_CLEAN_IMAGE            the clean test image (CONT-1), with no credential in it
 //   FACTORY_CLEAN_COMMAND          optional, a JSON array of strings, default ["npm","test"]
 //   FACTORY_PROXY_URL              the egress proxy URL that the runner may reach
-//   FACTORY_STATE_DIR              optional, default ./state (SQLite file and the STOP file)
-//   FACTORY_WEBHOOK_PORT           optional, default 8443
+//   FACTORY_STATE_DIR              optional, default ./state (per-mode SQLite file and STOP file, and the instance lock)
+//   FACTORY_WEBHOOK_PORT           optional, default 8443 (gcp mode only)
 import { randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import { createDockerClient, createOpencodeAgent, execFileRunner, type DockerClient } from "./agent";
 import { runCleanContainer, type CleanRunResult } from "./container/clean";
-import { loadSettings } from "./core/settings";
+import { dbFileForMode, loadSettings } from "./core/settings";
 import { rulesFromSettings } from "./intake/rules";
-import type { FileChange, Reviewer } from "./ports";
+import type { FileChange, Intake, Reviewer } from "./ports";
 import { createOrchestrator, type Orchestrator } from "./orchestrator";
+import { acquireInstanceLock } from "./orchestrator/lock";
 import { createSqliteStore } from "./orchestrator/sqlite-store";
 import { createWebhookIntake } from "./orchestrator/webhook";
 import { createPage, PAGE_PORT } from "./page/page";
@@ -26,6 +27,9 @@ import { createFetchGitHubClient, createTracker } from "./tracker";
 
 const DEFAULT_WEBHOOK_PORT = 8443;
 const DEFAULT_CLEAN_COMMAND: readonly string[] = ["npm", "test"];
+
+/** Set once the instance lock is taken. Released on shutdown, and on a failed start. */
+let releaseLock: (() => void) | undefined;
 
 function requireEnv(name: string): string {
   const value = process.env[name];
@@ -101,8 +105,13 @@ async function main(): Promise<void> {
   if (!Number.isInteger(webhookPort) || webhookPort < 1 || webhookPort > 65535) {
     throw new Error("FACTORY_WEBHOOK_PORT is not a port number");
   }
+  const local = settings.mode === "local";
 
-  const store = createSqliteStore(join(stateDir, "factory.db"));
+  // One instance per state directory. The lock is taken before the store opens, so a second instance touches no state.
+  mkdirSync(stateDir, { recursive: true });
+  releaseLock = acquireInstanceLock(join(stateDir, ".factory.lock"));
+
+  const store = createSqliteStore(dbFileForMode(stateDir, settings.mode));
   const tracker = createTracker({
     client: createFetchGitHubClient({ token: readSecretFile(requireEnv("FACTORY_GITHUB_TOKEN_FILE")) }),
     org: settings.org,
@@ -120,19 +129,25 @@ async function main(): Promise<void> {
   // needs a reviewer: without one the orchestrator would pass every review and turn on auto-merge. So it is armed
   // only when a reviewer is set here, and it stays off until then. A queued_for_build item then waits, as in S1.
   const reviewer: Reviewer | undefined = undefined;
-  const intake = createWebhookIntake({
-    secret: readSecretFile(requireEnv("FACTORY_WEBHOOK_SECRET_FILE")),
-    rules: rulesFromSettings(settings),
-    store,
-    port: webhookPort,
-  });
+  // Local mode has no webhook. The orchestrator starts no intake there, so this one only fills the port.
+  const intake: Intake = local
+    ? { start: async () => {}, stop: async () => {} }
+    : createWebhookIntake({
+        secret: readSecretFile(requireEnv("FACTORY_WEBHOOK_SECRET_FILE")),
+        rules: rulesFromSettings(settings),
+        store,
+        port: webhookPort,
+      });
 
   let orch!: Orchestrator;
   const page = createPage({
     ownerLogin: settings.ownerLogin,
     items: () => orch.items(),
-    stopFile: join(stateDir, "run", "STOP"),
+    stopFile: join(stateDir, settings.mode, "run", "STOP"),
     agent,
+    mode: settings.mode,
+    // The fetch button (PAGE-2) exists only in local mode.
+    ...(local ? { fetchNow: () => orch.fetchNow() } : {}),
   });
   orch = createOrchestrator({
     settings,
@@ -159,7 +174,11 @@ async function main(): Promise<void> {
 
   await page.listen(PAGE_PORT, "127.0.0.1");
   await orch.start();
-  console.error(`factory: running. Webhook on port ${webhookPort}, private page on ${PAGE_PORT}.`);
+  console.error(
+    local
+      ? `factory: running in local mode. Private page on ${PAGE_PORT}.`
+      : `factory: running. Webhook on port ${webhookPort}, private page on ${PAGE_PORT}.`,
+  );
   if (reviewer === undefined) console.error("factory: the build half is off: no reviewer is wired (REV-1).");
 
   let closing = false;
@@ -169,6 +188,7 @@ async function main(): Promise<void> {
     await orch.stop();
     await page.close();
     store.close();
+    releaseLock?.();
     process.exit(0);
   };
   process.once("SIGINT", () => void shutdown());
@@ -179,5 +199,7 @@ try {
   await main();
 } catch (err: unknown) {
   console.error("factory: failed to start:", errorText(err));
+  // Frees the lock taken above. It is unset when another instance holds the lock, so that lock is left alone.
+  releaseLock?.();
   process.exitCode = 1;
 }

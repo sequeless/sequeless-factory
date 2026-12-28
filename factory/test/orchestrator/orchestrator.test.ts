@@ -1246,12 +1246,22 @@ describe("S4: local mode", () => {
   it("fetchNow restores spec files, so a build continues after a restart", async () => {
     const env = setupBuild({
       settings: { mode: "local" },
+      issues: [],
       script: () => okResult(codeFiles()),
       reviewer: passingReviewer,
       cleanRun: cleanPassWhenCodePresent,
       stopped: true,
     });
     await seedQueuedForBuild(env.store);
+    // The earlier process opened the draft PR. The fake records it, as the real tracker finds it by branch.
+    await env.tracker.openDraftPr({
+      itemId: "sequeless/sequeless-home#7",
+      targetRepo: TARGET,
+      branch: "factory/sequeless-sequeless-home-7",
+      title: "spec: task 1",
+      body: "spec",
+      files: goodFiles(),
+    });
     env.tracker.factoryPullRequests.push(localPr({ ci: "pending", specFiles: goodFiles() }));
     await env.orch.start();
 
