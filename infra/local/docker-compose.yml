@@ -1,0 +1,83 @@
+# Factory on one computer: the orchestrator, the private page and the egress proxy. No GCP and no Tailscale.
+# Spec: docs/specs/s4/LOCAL-1.md. Images are built from factory/Dockerfile (targets factory and egress).
+#
+# Start: docker compose up --build -d   (run in this directory)
+# Secret file: ./secrets/github-token (mode 600), the bot token. It is git-ignored. Never put a secret value in this
+#   file or in an image.
+# Owner values: ./settings.local.json (mode 600), a copy of factory/config/settings.json with "mode": "local" and the
+#   owner values. It is git-ignored. Never commit it.
+# Page: http://127.0.0.1:8088. It is published on the loopback address only.
+name: factory-local
+
+services:
+  factory:
+    # Runs the orchestrator and the private page. It holds the bot token. It mounts the host docker.sock so that it can
+    # start the runner and clean containers on the host daemon. Those containers get no socket and no credential.
+    build:
+      context: ../../factory
+      dockerfile: Dockerfile
+      target: factory
+    environment:
+      FACTORY_LIVE: "1"
+      FACTORY_STATE_DIR: /var/lib/factory/state
+      FACTORY_GITHUB_TOKEN_FILE: /run/secrets/github-token
+      FACTORY_RUNNER_IMAGE: ${FACTORY_RUNNER_IMAGE:-sequeless/factory-runner:dev}
+      FACTORY_CLEAN_IMAGE: ${FACTORY_CLEAN_IMAGE:-sequeless/factory-clean:dev}
+      FACTORY_PROXY_URL: http://egress:8080
+    secrets:
+      - github-token
+    volumes:
+      - factory-local-data:/var/lib/factory/state
+      - ./settings.local.json:/app/config/settings.local.json:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+    ports:
+      - "127.0.0.1:8088:8088"
+    depends_on:
+      - egress
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp
+
+  egress:
+    # The egress proxy. It forwards only the model HTTP paths to the Ollama endpoint on the host, and it adds no key.
+    # It is on the default network for the host route, and on the runner network, where the runners reach it.
+    # It publishes no port.
+    build:
+      context: ../../factory
+      dockerfile: Dockerfile
+      target: egress
+    environment:
+      FACTORY_OLLAMA_BASE: ${FACTORY_OLLAMA_BASE:-http://host.docker.internal:11434}
+      FACTORY_EGRESS_PORT: "8080"
+    extra_hosts:
+      - host.docker.internal:host-gateway
+    networks:
+      - default
+      - factory-runner-net
+    expose:
+      - "8080"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp
+
+networks:
+  # The runners join this network at run time. It is internal: it has no route to the internet or to the host.
+  factory-runner-net:
+    name: factory-runner-net
+    internal: true
+
+volumes:
+  factory-local-data:
+    name: factory-local-data
+
+secrets:
+  github-token:
+    file: ./secrets/github-token
