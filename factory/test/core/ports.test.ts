@@ -259,6 +259,23 @@ describe("Tracker double", () => {
     await t.comment("sequeless/sequeless-home", 5, "blocked");
     expect(t.comments).toEqual([{ repo: "sequeless/sequeless-home", issueNumber: 5, body: "blocked" }]);
   });
+
+  it("returns copies of the settable factoryPullRequests list", async () => {
+    const t = createFakeTracker();
+    expect(await t.listFactoryPullRequests("sequeless/sequeless-prototype")).toEqual([]);
+    t.factoryPullRequests.push({
+      number: 10,
+      state: "closed",
+      merged: true,
+      ci: "success",
+      specFiles: [{ path: "docs/specs/x/README.md", content: "# x" }],
+    });
+    const out = await t.listFactoryPullRequests("sequeless/sequeless-prototype");
+    expect(out).toHaveLength(1);
+    expect(out[0]).toMatchObject({ number: 10, merged: true, ci: "success" });
+    out[0]!.specFiles[0]!.content = "changed";
+    expect((await t.listFactoryPullRequests("sequeless/sequeless-prototype"))[0]!.specFiles[0]!.content).toBe("# x");
+  });
 });
 
 describe("Agent double", () => {
