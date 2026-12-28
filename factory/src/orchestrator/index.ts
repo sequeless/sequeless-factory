@@ -1,7 +1,9 @@
-// The orchestrator joins the ports and makes each S1 transition. State lives in the Store (SQLite).
+// The orchestrator joins the ports and makes each S1 and S3 transition. State lives in the Store (SQLite).
 //
 // Every pass (an event, a run end, a reconcile, the start) runs under one lock, so two passes never
 // interleave. A run is not awaited under the lock: its end takes the lock later.
+import { checkCodeCommit } from "../code/rules";
+import type { CleanRunResult } from "../container/clean";
 import type { LiveSettings } from "../core/settings";
 import { usesSlot, type ItemState } from "../core/states";
 import { createPoller } from "../intake/poll";
@@ -9,6 +11,7 @@ import { commentHasEffect, evaluate, rulesFromSettings, type IntakeRules } from 
 import { detectOwnerMoves } from "../order/pins";
 import { orderQueue, type OrderItem, type Pin } from "../order/queue";
 import { splitIssue } from "../order/split";
+import { readyUp, recordMerged, recordRevert, shouldEnableAutoMerge, type MergeRecord } from "../merge";
 import type {
   Agent,
   AgentTask,
@@ -17,12 +20,13 @@ import type {
   IntakeEvent,
   Page,
   QueueEntry,
+  Reviewer,
   RunResult,
   Store,
   Tracker,
   WorkItem,
 } from "../ports";
-import { specBranch, specPrBody, specPrompt, validateSpecFiles } from "./spec";
+import { buildPrompt, specBranch, specPrBody, specPrompt, validateSpecFiles } from "./spec";
 
 export { validateSpecFiles } from "./spec";
 
@@ -39,6 +43,13 @@ export interface OrchestratorDeps {
   page: Pick<Page, "isStopped">;
   /** The S1 gate for a spec. Anything but `true` blocks the item. */
   ciAccepted(item: WorkItem, files: FileChange[]): Promise<boolean>;
+  /**
+   * Reviews each code commit. Default: every review passes, as ORCH-3 specifies. That default is for tests
+   * and the library; the live entry point arms the build half only with a real reviewer (main.ts).
+   */
+  reviewer?: Reviewer;
+  /** The clean container for one set of staged files (CONT-1). The build half is armed only when this is given. */
+  cleanRun?: (files: FileChange[]) => Promise<CleanRunResult>;
   /** Default: one hour. */
   reconcileIntervalMs?: number;
   /** Called for each failure that the orchestrator does not rethrow. Default: console.error. */
@@ -56,17 +67,32 @@ export interface Orchestrator {
   idle(): Promise<void>;
   /** The items in queue order, with `pinned` from the queue entries. */
   items(): Promise<WorkItem[]>;
+  /** A ready item was merged: `ready -> merged`, and the merge is recorded. */
+  handleMerged(itemId: string): Promise<void>;
+  /** A merge was reverted: the revert is recorded with auto-merge off. The state does not change. */
+  handleReverted(itemId: string): Promise<void>;
+  /** The merge records, in the order they were made. */
+  merges(): MergeRecord[];
 }
 
-type FailReason = "timeout" | "error" | "invalid";
+/** A run takes an item in `spec` (a spec run) or in `build` (a build run). */
+type RunPhase = "spec" | "build";
+
+type FailReason = "timeout" | "error" | "invalid" | "code" | "lost-spec" | "tests" | "review";
 
 const FAIL_TEXT: Record<FailReason, string> = {
   timeout: "the run timed out",
   error: "the run failed",
   invalid: "the spec did not pass the factory check",
+  code: "the code commit did not pass the factory check",
+  "lost-spec":
+    "the spec files of this item are not known to this process, so the tests cannot be checked. Comment on this issue to queue it again",
+  tests: "the tests did not fail before the code commit and pass after it in the clean container",
+  review: "the reviewer sent the code commit back a second time",
 };
 
 const CI_TEXT = "the spec was not accepted";
+const GATES_TEXT = "the PR could not be marked ready, or auto-merge could not be turned on";
 const ORDER_REFUSED_TEXT =
   "Factory: the queue could not be written to the Project. The order is kept in the factory and is written again at the next comparison.";
 
@@ -77,6 +103,8 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
   const interval = deps.reconcileIntervalMs ?? HOUR_MS;
   const rules: IntakeRules = rulesFromSettings(settings);
   const poller = createPoller({ tracker, store, rules, intervalMs: interval, onError: report });
+  const cleanRun = deps.cleanRun;
+  const reviewer: Reviewer = deps.reviewer ?? { review: async () => ({ verdict: "pass", notes: "" }) };
 
   /** Events that failed since the last reconcile or start. They are tried again then, not sooner. */
   const failed = new Set<string>();
@@ -88,6 +116,12 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
   let timer: ReturnType<typeof setInterval> | undefined;
   /** The ids in the order that the bot last wrote to the Project. Unset until the first successful write. */
   let published: readonly string[] | undefined;
+  /** The files of each item's spec run, from this process. Lost on restart. A build needs them for its checks. */
+  const specFilesOf = new Map<string, FileChange[]>();
+  /** Send-backs that the reviewer has made for each item, from this process. The limit is one. */
+  const sendBacks = new Map<string, number>();
+  /** The merges and reverts, in the order they were made. From this process. */
+  const mergeRecords: MergeRecord[] = [];
 
   let chain: Promise<void> = Promise.resolve();
   /** Runs `task` after every pass before it. A failure is returned to the caller, not to the chain. */
@@ -255,28 +289,49 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
 
   // ---------- scheduler and runs ----------
 
-  /** Starts runs while a slot is open, the STOP file is absent and an item is queued. Does not wait for them. */
+  /** The state a run's item goes back to: a spec run returns to queued, a build run to queued_for_build. */
+  function requeuedState(state: ItemState): ItemState {
+    return state === "build" ? "queued_for_build" : "queued";
+  }
+
+  /**
+   * The first item in queue order that a run can take: a queued item (a spec run), or a queued_for_build
+   * item when the build half is armed (a build run). Items outside the queue are not eligible.
+   */
+  async function nextRunnable(): Promise<WorkItem | undefined> {
+    const byId = new Map((await store.list()).map((it) => [it.id, it] as const));
+    for (const e of await store.loadQueue()) {
+      const it = byId.get(e.itemId);
+      if (it?.state === "queued") return it;
+      if (it?.state === "queued_for_build" && cleanRun !== undefined) return it;
+    }
+    return undefined;
+  }
+
+  /** Starts runs while a slot is open, the STOP file is absent and an item can run. Does not wait for them. */
   async function schedule(): Promise<void> {
     while (!hold) {
       if ((await store.slotsInUse()) >= settings.slots) return;
-      const next = await store.topQueued();
-      if (next === undefined) return;
       if (page.isStopped()) return;
+      const next = await nextRunnable();
+      if (next === undefined) return;
 
-      await store.transition(next.id, "spec");
-      await setStateSafe(next.id, "spec");
+      const phase: RunPhase = next.state === "queued" ? "spec" : "build";
+      const back = requeuedState(phase);
+      await store.transition(next.id, phase);
+      await setStateSafe(next.id, phase);
       // The STOP file may appear between the two checks. Then the item goes back and nothing runs.
       if (page.isStopped()) {
-        await store.transition(next.id, "queued");
-        await setStateSafe(next.id, "queued");
+        await store.transition(next.id, back);
+        await setStateSafe(next.id, back);
         return;
       }
-      startRun(next);
+      startRun(next, phase);
     }
   }
 
-  function startRun(item: WorkItem): void {
-    const run: Promise<void> = execute(item)
+  function startRun(item: WorkItem, phase: RunPhase): void {
+    const run: Promise<void> = execute(item, phase)
       .catch(report)
       .finally(() => {
         inflight.delete(run);
@@ -284,11 +339,12 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
     inflight.add(run);
   }
 
-  /** One run. The timer sets the timeout flag before it kills, so the flag decides over "killed". */
-  async function execute(item: WorkItem): Promise<void> {
+  /** One run, spec or build. The timer sets the timeout flag before it kills, so the flag decides over "killed". */
+  async function execute(item: WorkItem, phase: RunPhase): Promise<void> {
+    const spec = phase === "build" ? specFilesOf.get(item.id) : undefined;
     const task: AgentTask = {
       itemId: item.id,
-      prompt: specPrompt(item, settings.targetRepo),
+      prompt: phase === "spec" ? specPrompt(item, settings.targetRepo) : buildPrompt(item, settings.targetRepo, spec ?? []),
       model: settings.model,
       timeoutMin: settings.runTimeoutMin,
     };
@@ -311,7 +367,7 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
 
     await serial(async () => {
       try {
-        await finishRun(item.id, timedOut, result, thrown);
+        await finishRun(item.id, phase, timedOut, result, thrown);
       } catch (err) {
         report(err);
       }
@@ -319,10 +375,16 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
     });
   }
 
-  async function finishRun(id: string, timedOut: boolean, result: RunResult | undefined, thrown: unknown): Promise<void> {
+  async function finishRun(
+    id: string,
+    phase: RunPhase,
+    timedOut: boolean,
+    result: RunResult | undefined,
+    thrown: unknown,
+  ): Promise<void> {
     const item = await store.get(id);
-    if (item?.state !== "spec") {
-      throw new Error(`run ended for ${id}, which is not in spec`);
+    if (item?.state !== phase) {
+      throw new Error(`run ended for ${id}, which is not in ${phase}`);
     }
     if (timedOut) return attemptFailed(item, "timeout");
     if (result === undefined) {
@@ -340,7 +402,7 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
         return attemptFailed(item, "timeout");
       case "ok":
         try {
-          return await finishOk(item, result.files);
+          return item.state === "spec" ? await finishOk(item, result.files) : await finishBuild(item, result.files);
         } catch (err) {
           report(err);
           return attemptFailed(item, "error");
@@ -350,7 +412,7 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
     }
   }
 
-  /** A run that produced files: the factory checks them, CI-gate decides, then the draft PR opens. */
+  /** A spec run that produced files: the factory checks them, CI-gate decides, then the draft PR opens. */
   async function finishOk(item: WorkItem, files: FileChange[]): Promise<void> {
     if (validateSpecFiles(files).length > 0) return attemptFailed(item, "invalid");
 
@@ -363,6 +425,7 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
     if (!accepted) {
       await store.transition(item.id, "blocked");
       await setStateSafe(item.id, "blocked");
+      forget(item.id);
       await commentBlocked(item, CI_TEXT);
       return;
     }
@@ -375,26 +438,109 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
       body: specPrBody(item, files),
       files,
     });
+    specFilesOf.set(item.id, files);
     await store.transition(item.id, "queued_for_build", { prNumber: pr.number });
     await setStateSafe(item.id, "queued_for_build");
   }
 
-  /** An attempt failed: back to queued while attempts remain, else blocked with one comment. */
+  /**
+   * A build run that produced files: the rules, the push, the fail-before and pass-after runs in the clean
+   * container, the review, then the gates. An error before the gates is an attempt failure; an error in
+   * the gates blocks the item.
+   */
+  async function finishBuild(item: WorkItem, files: FileChange[]): Promise<void> {
+    if (files.length === 0 || files.some((f) => typeof f.path !== "string" || typeof f.content !== "string")) {
+      return attemptFailed(item, "code");
+    }
+
+    // The spec files of this process's spec run. After a restart, paths under docs/specs/ stand in for them.
+    const spec = specFilesOf.get(item.id);
+    const specPaths =
+      spec !== undefined ? spec.map((f) => f.path) : files.map((f) => f.path).filter((p) => p.startsWith("docs/specs/"));
+    const check = checkCodeCommit(specPaths, files.map((f) => f.path));
+    if (!check.ok) {
+      report(check.violations.join("\n"));
+      return attemptFailed(item, "code");
+    }
+    if (spec === undefined) return attemptFailed(item, "lost-spec");
+    if (item.prNumber === null) throw new Error(`no draft PR for ${item.id}`);
+    if (cleanRun === undefined) throw new Error("the build half is not armed: cleanRun is missing");
+
+    await tracker.pushFilesToPr({
+      itemId: item.id,
+      targetRepo: item.targetRepo,
+      branch: specBranch(item.id),
+      message: `code: ${item.title}`,
+      files,
+    });
+
+    // Fail before: the spec's tests must not pass without the code. Pass after: they must pass with it.
+    const before = await cleanRun(spec);
+    if (before.kind === "ok") return attemptFailed(item, "tests");
+    const after = await cleanRun([...spec, ...files]);
+    if (after.kind !== "ok") return attemptFailed(item, "tests");
+
+    // The one send-back: it returns the item to queued_for_build and counts no attempt.
+    const used = sendBacks.get(item.id) ?? 0;
+    const review = await reviewer.review({
+      itemId: item.id,
+      diff: renderFiles(files),
+      specSummary: renderFiles(spec),
+      sendBacksUsed: used,
+    });
+    if (review.verdict === "send-back") {
+      if (used >= 1) return attemptFailed(item, "review");
+      sendBacks.set(item.id, used + 1);
+      return backToQueued(item);
+    }
+
+    // The gates. CI decides the door: the bot only marks the PR ready and turns on auto-merge.
+    await store.transition(item.id, "gates");
+    await setStateSafe(item.id, "gates");
+    try {
+      await readyUp(tracker, item.prNumber);
+    } catch (err) {
+      report(err);
+      return gatesBlocked(item);
+    }
+    await store.transition(item.id, "ready");
+    await setStateSafe(item.id, "ready");
+    forget(item.id);
+  }
+
+  /** An attempt failed: back to the queue of its phase while attempts remain, else blocked with one comment. */
   async function attemptFailed(item: WorkItem, reason: FailReason): Promise<void> {
     const n = item.attempts + 1;
+    const back = requeuedState(item.state);
     if (n < settings.attempts) {
-      await store.transition(item.id, "queued", { attempts: n });
-      await setStateSafe(item.id, "queued");
+      await store.transition(item.id, back, { attempts: n });
+      await setStateSafe(item.id, back);
       return;
     }
     await store.transition(item.id, "blocked", { attempts: n });
     await setStateSafe(item.id, "blocked");
+    forget(item.id);
     await commentBlocked(item, FAIL_TEXT[reason]);
   }
 
   async function backToQueued(item: WorkItem): Promise<void> {
-    await store.transition(item.id, "queued");
-    await setStateSafe(item.id, "queued");
+    const back = requeuedState(item.state);
+    await store.transition(item.id, back);
+    await setStateSafe(item.id, back);
+  }
+
+  /** The gates failed: the item is blocked with no attempt counted. */
+  async function gatesBlocked(item: WorkItem): Promise<void> {
+    await store.transition(item.id, "blocked");
+    await setStateSafe(item.id, "blocked");
+    forget(item.id);
+    await commentBlocked(item, GATES_TEXT);
+  }
+
+  /** Drops what a run remembers about an item that has left the build path. */
+  function forget(id: string): void {
+    specFilesOf.delete(id);
+    sendBacks.delete(id);
   }
 
   async function commentBlocked(item: WorkItem, reason: string): Promise<void> {
@@ -403,6 +549,28 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
       item.issueNumber,
       `Factory: ${reason}. This item is now blocked. Comment on this issue to queue it again.`,
     );
+  }
+
+  // ---------- merges ----------
+
+  async function handleMerged(itemId: string): Promise<void> {
+    await serial(async () => {
+      const item = await store.get(itemId);
+      if (item === undefined || item.prNumber === null) throw new Error(`no PR to merge for ${itemId}`);
+      // Only a ready item reaches this, and readyUp turned auto-merge on for it.
+      const record = recordMerged(itemId, item.prNumber, shouldEnableAutoMerge(item.state));
+      await store.transition(itemId, "merged");
+      await setStateSafe(itemId, "merged");
+      mergeRecords.push(record);
+    });
+  }
+
+  async function handleReverted(itemId: string): Promise<void> {
+    await serial(async () => {
+      const item = await store.get(itemId);
+      if (item === undefined || item.prNumber === null) throw new Error(`no PR to revert for ${itemId}`);
+      mergeRecords.push(recordRevert(recordMerged(itemId, item.prNumber, true)));
+    });
   }
 
   // ---------- reconcile, start, idle ----------
@@ -424,10 +592,12 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
       failed.clear();
       hold = false;
       await agent.killAll();
+      // A run that was in flight at the crash starts again from its queue: spec runs and build runs alike.
       for (const it of await store.list()) {
-        if (it.state !== "spec") continue;
-        await store.transition(it.id, "queued");
-        await setStateSafe(it.id, "queued");
+        if (it.state !== "spec" && it.state !== "build") continue;
+        const back = requeuedState(it.state);
+        await store.transition(it.id, back);
+        await setStateSafe(it.id, back);
       }
       await passEvents();
       await intake.start(onEvent);
@@ -473,7 +643,21 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
     return out;
   }
 
-  return { start, stop, reconcile, idle, items };
+  return {
+    start,
+    stop,
+    reconcile,
+    idle,
+    items,
+    handleMerged,
+    handleReverted,
+    merges: () => mergeRecords.map((r) => ({ ...r })),
+  };
+}
+
+/** The plain text of files, for the reviewer. The reviewer treats it as untrusted. */
+function renderFiles(files: readonly FileChange[]): string {
+  return files.map((f) => `--- ${f.path}\n${f.content}`).join("\n\n");
 }
 
 function noop(): void {

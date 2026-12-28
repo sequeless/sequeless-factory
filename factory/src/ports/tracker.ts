@@ -26,4 +26,19 @@ export interface Tracker {
     files: FileChange[];
   }): Promise<{ number: number; url: string }>;
   comment(repo: string, issueNumber: number, body: string): Promise<void>;
+  /**
+   * Adds one commit with these files on top of the branch of a draft PR. Each call adds a commit.
+   * The build half calls it once per build run, after the commit passes the rules.
+   */
+  pushFilesToPr(a: {
+    itemId: string;
+    targetRepo: string;
+    branch: string;
+    message: string;
+    files: FileChange[];
+  }): Promise<void>;
+  /** Marks the PR ready for review. Same shape as the MergeActions of the merge module. */
+  markReady(prNumber: number): Promise<void>;
+  /** Turns on auto-merge for the PR. The factory never merges itself: CI and the repository decide. */
+  enableAutoMerge(prNumber: number): Promise<void>;
 }

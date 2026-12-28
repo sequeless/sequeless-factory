@@ -111,6 +111,33 @@ export function specPrompt(item: Pick<WorkItem, "id" | "title" | "body">, target
   ].join("\n");
 }
 
+/**
+ * The build task: the spec files of the item (as returned by its spec run) and the title and body. The agent
+ * writes code only; the factory checks the commit and runs the tests in the clean container, not the agent.
+ */
+export function buildPrompt(
+  item: Pick<WorkItem, "id" | "title" | "body">,
+  targetRepo: string,
+  spec: readonly FileChange[],
+): string {
+  return [
+    "Write the code for one work item of the factory. Make the tests of the spec below pass.",
+    'Answer with one JSON object: {"files": [{"path": string, "content": string}], "log": string}.',
+    "Write code files only. Do not change the spec files, the build files (pom.xml, package.json, and the like) or anything under .github/.",
+    `Target repository: ${targetRepo}`,
+    `Work item: ${item.id}`,
+    "",
+    "Spec files:",
+    ...spec.flatMap((f) => [`--- ${f.path}`, f.content]),
+    "",
+    "Title:",
+    item.title,
+    "",
+    "Body:",
+    item.body,
+  ].join("\n");
+}
+
 /** The PR body. It names the files and the item, and holds no text from the issue. */
 export function specPrBody(item: Pick<WorkItem, "issueRepo" | "issueNumber" | "parentNumber">, files: readonly FileChange[]): string {
   return [

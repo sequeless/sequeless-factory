@@ -1,5 +1,5 @@
 // In-memory doubles for the ports. No network, no GitHub, no Docker.
-import { canTransition, IllegalTransitionError, usesSlot, type ItemState } from "../core/states";
+import { canTransitionAll, IllegalTransitionError, usesSlot, type ItemState } from "../core/states";
 import type {
   Agent,
   AgentTask,
@@ -7,6 +7,7 @@ import type {
   Egress,
   EgressRequest,
   EgressResponse,
+  FileChange,
   Intake,
   IntakeEvent,
   Issue,
@@ -71,7 +72,7 @@ export function createMemoryStore(): Store {
     async transition(id, to, patch = {}) {
       const cur = items.get(id);
       if (cur === undefined) throw new Error(`unknown item ${id}`);
-      if (!canTransition(cur.state, to)) throw new IllegalTransitionError(cur.state, to);
+      if (!canTransitionAll(cur.state, to)) throw new IllegalTransitionError(cur.state, to);
 
       const next: WorkItem = { ...cur, state: to };
       if (cur.state === "blocked" && to === "queued") next.attempts = 0;
@@ -133,6 +134,12 @@ export type FakeTracker = Tracker & {
   prs: { itemId: string; number: number }[];
   comments: { repo: string; issueNumber: number; body: string }[];
   states: Map<string, ItemState>;
+  /** Each pushFilesToPr call, in order. */
+  pushes: { itemId: string; branch: string; message: string; files: FileChange[] }[];
+  /** Each markReady call, by PR number, in order. */
+  readyUps: number[];
+  /** Each enableAutoMerge call, by PR number, in order. */
+  autoMerges: number[];
 };
 
 export function createFakeTracker(seed: { issues?: Issue[]; comments?: Comment[] } = {}): FakeTracker {
@@ -144,6 +151,9 @@ export function createFakeTracker(seed: { issues?: Issue[]; comments?: Comment[]
   const prByItem = new Map<string, { number: number; url: string }>();
   const comments: { repo: string; issueNumber: number; body: string }[] = [];
   const states = new Map<string, ItemState>();
+  const pushes: FakeTracker["pushes"] = [];
+  const readyUps: number[] = [];
+  const autoMerges: number[] = [];
   let queue: QueueEntry[] = [];
   // Issues and PRs share one number space, as on GitHub.
   let nextNumber = Math.max(0, ...issues.map((i) => i.number)) + 1;
@@ -153,6 +163,9 @@ export function createFakeTracker(seed: { issues?: Issue[]; comments?: Comment[]
     prs,
     comments,
     states,
+    pushes,
+    readyUps,
+    autoMerges,
 
     async listOpenIssues(repo) {
       return issues.filter((i) => i.open && i.repo === repo).map(clone);
@@ -210,6 +223,19 @@ export function createFakeTracker(seed: { issues?: Issue[]; comments?: Comment[]
 
     async comment(repo, issueNumber, body) {
       comments.push({ repo, issueNumber, body });
+    },
+
+    async pushFilesToPr(a) {
+      if (!prByItem.has(a.itemId)) throw new Error(`no draft PR for ${a.itemId}`);
+      pushes.push({ itemId: a.itemId, branch: a.branch, message: a.message, files: a.files.map((f) => ({ ...f })) });
+    },
+
+    async markReady(prNumber) {
+      readyUps.push(prNumber);
+    },
+
+    async enableAutoMerge(prNumber) {
+      autoMerges.push(prNumber);
     },
   };
 }

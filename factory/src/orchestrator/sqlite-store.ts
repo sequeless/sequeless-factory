@@ -3,7 +3,7 @@
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { canTransition, IllegalTransitionError, SLOT_STATES, type ItemState } from "../core/states";
+import { canTransitionAll, IllegalTransitionError, SLOT_STATES, type ItemState } from "../core/states";
 import type { IntakeEvent, QueueEntry, Store, TransitionPatch, WorkItem } from "../ports";
 
 export type SqliteStore = Store & { close(): void };
@@ -169,7 +169,7 @@ export function createSqliteStore(path: string): SqliteStore {
       return tx(() => {
         const cur = getItem(id);
         if (cur === undefined) throw new Error(`unknown item ${id}`);
-        if (!canTransition(cur.state, to)) throw new IllegalTransitionError(cur.state, to);
+        if (!canTransitionAll(cur.state, to)) throw new IllegalTransitionError(cur.state, to);
 
         const next: WorkItem = { ...cur, state: to };
         if (cur.state === "blocked" && to === "queued") next.attempts = 0;
