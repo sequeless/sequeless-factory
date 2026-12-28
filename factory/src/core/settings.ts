@@ -2,6 +2,9 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+/** `gcp` runs on the GCP instance; `local` runs on one computer with its own state file. */
+export type FactoryMode = "gcp" | "local";
+
 // A type alias, not an interface: the test casts Settings to Record<string, unknown>,
 // which needs the implicit index signature that only type literals have.
 export type Settings = {
@@ -13,6 +16,7 @@ export type Settings = {
   attempts: number;
   runTimeoutMin: number;
   model: string;
+  mode: FactoryMode;
   ownerLogin?: string;
   authorIds?: number[];
   botId?: number;
@@ -45,6 +49,7 @@ interface Rule {
 const nonEmpty = (v: unknown): boolean => typeof v === "string" && v.length > 0;
 const posInt = (v: unknown): boolean => typeof v === "number" && Number.isSafeInteger(v) && v >= 1;
 const posIntList = (v: unknown): boolean => Array.isArray(v) && v.length > 0 && v.every(posInt);
+const isMode = (v: unknown): boolean => v === "gcp" || v === "local";
 
 const SCHEMA: Record<keyof Settings, Rule> = {
   org: { owner: false, expect: "a non-empty string", ok: nonEmpty },
@@ -55,6 +60,7 @@ const SCHEMA: Record<keyof Settings, Rule> = {
   attempts: { owner: false, expect: "an integer >= 1", ok: posInt },
   runTimeoutMin: { owner: false, expect: "an integer >= 1", ok: posInt },
   model: { owner: false, expect: "a non-empty string", ok: nonEmpty },
+  mode: { owner: false, expect: '"gcp" or "local"', ok: isMode },
   ownerLogin: { owner: true, expect: "a non-empty string", ok: nonEmpty },
   authorIds: { owner: true, expect: "a non-empty array of integers >= 1", ok: posIntList },
   botId: { owner: true, expect: "an integer >= 1", ok: posInt },
@@ -154,4 +160,9 @@ export function loadSettings(opts: { configDir?: string; live?: boolean } = {}):
   return opts.live
     ? resolveSettings(defaults, local, { live: true })
     : resolveSettings(defaults, local, { live: false });
+}
+
+/** The SQLite file for one mode, inside `stateDir`. Pure: no I/O. */
+export function dbFileForMode(stateDir: string, mode: FactoryMode): string {
+  return join(stateDir, mode, "factory.db");
 }

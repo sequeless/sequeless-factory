@@ -32,6 +32,7 @@ const base: LiveSettings = {
   attempts: 1,
   runTimeoutMin: 60,
   model: "qwen-agent:latest",
+  mode: "gcp",
   ownerLogin: OWNER_LOGIN,
   authorIds: [OWNER],
   botId: BOT,
