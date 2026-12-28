@@ -973,7 +973,8 @@ type BuildOpts = Opts & {
 
 function setupBuild(o: BuildOpts = {}) {
   const store = createMemoryStore();
-  const tracker = createFakeTracker({ issues: o.issues ?? [issue(1)] });
+  // One task, so one sub-issue and one item: the task counts below assume a single item.
+  const tracker = createFakeTracker({ issues: o.issues ?? [issue(1, { body: tasks(1) })] });
   const agent = createFakeAgent(o.script ?? (() => okResult()));
   const intake = createFakeIntake();
   const flag = { stopped: o.stopped ?? false };
@@ -1038,7 +1039,7 @@ describe("S3: build half", () => {
   it("takes a queued_for_build item through build and gates to ready with auto-merge on", async () => {
     const env = setupBuild({ script: specThenCode(), reviewer: passingReviewer, cleanRun: cleanPassWhenCodePresent });
     await env.orch.start();
-    await emit(env, opened(issue(1)));
+    await emit(env, opened(issue(1, { body: tasks(1) })));
 
     const item = (await env.store.list())[0]!;
     expect(item.state).toBe("ready");
@@ -1057,7 +1058,7 @@ describe("S3: build half", () => {
       cleanRun,
     });
     await env.orch.start();
-    await emit(env, opened(issue(1)));
+    await emit(env, opened(issue(1, { body: tasks(1) })));
 
     expect((await env.store.list())[0]!.state).toBe("blocked");
     expect(cleanRun).not.toHaveBeenCalled();
@@ -1071,7 +1072,7 @@ describe("S3: build half", () => {
       cleanRun: async () => ({ kind: "ok", exitCode: 0 }),
     });
     await env.orch.start();
-    await emit(env, opened(issue(1)));
+    await emit(env, opened(issue(1, { body: tasks(1) })));
 
     expect((await env.store.list())[0]!.state).toBe("blocked");
     expect(env.tracker.autoMerges).toEqual([]);
@@ -1084,7 +1085,7 @@ describe("S3: build half", () => {
       cleanRun: async () => ({ kind: "error", exitCode: 1 }),
     });
     await env.orch.start();
-    await emit(env, opened(issue(1)));
+    await emit(env, opened(issue(1, { body: tasks(1) })));
 
     expect((await env.store.list())[0]!.state).toBe("blocked");
     expect(env.tracker.autoMerges).toEqual([]);
@@ -1100,7 +1101,7 @@ describe("S3: build half", () => {
     };
     const env = setupBuild({ script: specThenCode(), reviewer, cleanRun: cleanPassWhenCodePresent });
     await env.orch.start();
-    await emit(env, opened(issue(1)));
+    await emit(env, opened(issue(1, { body: tasks(1) })));
 
     const item = (await env.store.list())[0]!;
     expect(item.state).toBe("ready");
@@ -1131,7 +1132,7 @@ describe("S3: build half", () => {
   it("records a merge and a revert", async () => {
     const env = setupBuild({ script: specThenCode(), reviewer: passingReviewer, cleanRun: cleanPassWhenCodePresent });
     await env.orch.start();
-    await emit(env, opened(issue(1)));
+    await emit(env, opened(issue(1, { body: tasks(1) })));
 
     const item = (await env.store.list())[0]!;
     expect(item.state).toBe("ready");

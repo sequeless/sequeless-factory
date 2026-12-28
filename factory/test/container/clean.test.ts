@@ -64,7 +64,7 @@ describe("buildCleanContainerEnv", () => {
 
 describe("runCleanContainer", () => {
   it("maps exit code 0 to ok and passes the timeout in milliseconds", async () => {
-    const exec: CleanExec = vi.fn(async () => ({ exitCode: 0, timedOut: false }));
+    const exec = vi.fn<CleanExec>(async () => ({ exitCode: 0, timedOut: false }));
     const out = await runCleanContainer(opts, exec);
     expect(out).toEqual({ kind: "ok", exitCode: 0 });
     expect(exec).toHaveBeenCalledOnce();
@@ -73,7 +73,7 @@ describe("runCleanContainer", () => {
   });
 
   it("uses the given timeoutMin", async () => {
-    const exec: CleanExec = vi.fn(async () => ({ exitCode: 0, timedOut: false }));
+    const exec = vi.fn<CleanExec>(async () => ({ exitCode: 0, timedOut: false }));
     await runCleanContainer({ ...opts, timeoutMin: 5 }, exec);
     expect(exec.mock.calls[0]![1]).toEqual({ timeoutMs: 300_000 });
   });
