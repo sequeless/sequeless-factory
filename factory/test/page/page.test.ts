@@ -254,3 +254,108 @@ describe("stop switch (S1-A5)", () => {
     expect(page.isStopped()).toBe(false);
   });
 });
+
+describe("local mode (PAGE-2)", () => {
+  function makeLocal(fetchNow?: () => Promise<string>) {
+    const page = createPage({
+      ownerLogin: OWNER,
+      items: async () => items,
+      stopFile,
+      agent: {
+        async killAll() {
+          kills++;
+        },
+      },
+      mode: "local",
+      ...(fetchNow !== undefined ? { fetchNow } : {}),
+    });
+    closers.push(() => page.close());
+    return page;
+  }
+
+  it("serves the queue and the stop switch with no login", async () => {
+    const page = makeLocal();
+    expect((await page.handle({ method: "GET", path: "/" })).status).toBe(200);
+    expect((await page.handle({ method: "POST", path: "/stop" })).status).toBe(200);
+    expect(existsSync(stopFile)).toBe(true);
+    expect(kills).toBe(1);
+    expect((await page.handle({ method: "POST", path: "/resume" })).status).toBe(200);
+    expect(page.isStopped()).toBe(false);
+  });
+
+  it("POST /fetch calls fetchNow once and shows the result as plain text", async () => {
+    let calls = 0;
+    const page = makeLocal(async () => {
+      calls++;
+      return "fetched: 2 events, 1 merged <b>note</b>";
+    });
+    const r = await page.handle({ method: "POST", path: "/fetch" });
+    expect(r.status).toBe(200);
+    expect(calls).toBe(1);
+    expect(r.body).toContain("fetched: 2 events, 1 merged &lt;b&gt;note&lt;/b&gt;");
+    expect(r.body).not.toContain("<b>note</b>");
+  });
+
+  it("shows a fetch form only in local mode with fetchNow given", async () => {
+    expect((await makeLocal(async () => "ok").handle({ method: "GET", path: "/" })).body).toContain(
+      'action="/fetch"',
+    );
+    expect((await makeLocal().handle({ method: "GET", path: "/" })).body).not.toContain('action="/fetch"');
+    expect((await make().handle({ method: "GET", path: "/", login: OWNER })).body).not.toContain(
+      'action="/fetch"',
+    );
+  });
+
+  it("POST /fetch is 404 without fetchNow and in gcp mode", async () => {
+    expect((await makeLocal().handle({ method: "POST", path: "/fetch" })).status).toBe(404);
+    expect((await make().handle({ method: "POST", path: "/fetch", login: OWNER })).status).toBe(404);
+  });
+
+  it("over HTTP, refuses a foreign Host and a missing Host, accepts loopback names", async () => {
+    const page = makeLocal(async () => "ok");
+    const port = await page.listen(0);
+
+    const evil = await http(port, "GET", "/", { Host: "evil.example" });
+    expect(evil.status).toBe(403);
+    expect(evil.body).toBe("");
+
+    const noHost = await new Promise<{ status: number }>((resolve, reject) => {
+      const req = request({ host: "127.0.0.1", port, method: "GET", path: "/", setHost: false }, (res) => {
+        res.resume();
+        res.on("end", () => resolve({ status: res.statusCode! }));
+      });
+      req.on("error", reject);
+      req.end();
+    });
+    expect(noHost.status).toBe(403);
+
+    expect((await http(port, "GET", "/", { Host: `127.0.0.1:${port}` })).status).toBe(200);
+    expect((await http(port, "GET", "/", { Host: `localhost:${port}` })).status).toBe(200);
+  });
+
+  it("over HTTP, refuses any request from a different site, and accepts same-origin", async () => {
+    const page = makeLocal(async () => "ok");
+    const port = await page.listen(0);
+
+    expect((await http(port, "GET", "/", { "Sec-Fetch-Site": "cross-site" })).status).toBe(403);
+    expect((await http(port, "POST", "/fetch", { "Sec-Fetch-Site": "same-site" })).status).toBe(403);
+    expect((await http(port, "GET", "/", { "Sec-Fetch-Site": "same-origin" })).status).toBe(200);
+    expect((await http(port, "POST", "/fetch", { "Sec-Fetch-Site": "none" })).status).toBe(200);
+  });
+
+  it("refuses to listen on a non-loopback host", async () => {
+    const page = makeLocal();
+    await expect(page.listen(0, "0.0.0.0")).rejects.toThrow();
+    expect(await page.listen(0)).toBeGreaterThan(0);
+  });
+
+  it("works over HTTP end to end: fetch, stop, resume with no header", async () => {
+    const page = makeLocal(async () => "fetched: 0 events");
+    const port = await page.listen(0);
+    expect((await http(port, "POST", "/fetch")).body).toContain("fetched: 0 events");
+    expect((await http(port, "POST", "/stop")).status).toBe(200);
+    expect(page.isStopped()).toBe(true);
+    expect((await http(port, "POST", "/resume")).status).toBe(200);
+    expect(page.isStopped()).toBe(false);
+  });
+});
