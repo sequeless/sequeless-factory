@@ -40,6 +40,26 @@ export function canTransition(from: ItemState, to: ItemState): boolean {
   return S1_PAIRS.has(`${from}>${to}`);
 }
 
+/** The transitions that S3 makes. `canTransition` stays S1-only; stores that serve S3 use `canTransitionAll`. */
+export const S3_TRANSITIONS: ReadonlyArray<readonly [ItemState, ItemState]> = [
+  ["queued_for_build", "build"],
+  ["build", "gates"],
+  ["build", "queued_for_build"],
+  ["build", "blocked"],
+  ["gates", "ready"],
+  ["gates", "blocked"],
+  ["ready", "merged"],
+  ["ready", "blocked"],
+];
+
+const ALL_PAIRS: ReadonlySet<string> = new Set(
+  [...S1_TRANSITIONS, ...S3_TRANSITIONS].map(([from, to]) => `${from}>${to}`),
+);
+
+export function canTransitionAll(from: ItemState, to: ItemState): boolean {
+  return ALL_PAIRS.has(`${from}>${to}`);
+}
+
 export function usesSlot(s: ItemState): boolean {
   return SLOT_STATES.includes(s);
 }
