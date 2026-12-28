@@ -1,11 +1,13 @@
 import type { ItemState } from "../core/states";
-import type { Comment, FileChange, Issue, QueueEntry } from "./types";
+import type { Comment, FactoryPullRequest, FileChange, Issue, QueueEntry } from "./types";
 
 /** GitHub side of the factory. A port has no credential field. */
 export interface Tracker {
   /** Open issues only. */
   listOpenIssues(repo: string): Promise<Issue[]>;
   listComments(repo: string): Promise<Comment[]>;
+  /** Read only. One entry per PR whose head branch starts with `factory/`. */
+  listFactoryPullRequests(repo: string): Promise<FactoryPullRequest[]>;
   /** Idempotent per (parent, key): the same input twice gives the same issues and creates none. */
   createSubIssues(
     parent: { repo: string; number: number },
