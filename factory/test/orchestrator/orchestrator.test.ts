@@ -12,7 +12,8 @@ import {
 import { createReceiver } from "../../src/intake/receiver";
 import { rulesFromSettings } from "../../src/intake/rules";
 import { createOrchestrator, validateSpecFiles } from "../../src/orchestrator";
-import type { AgentTask, FileChange, IntakeEvent, Issue, RunResult, WorkItem } from "../../src/ports";
+import type { CleanRunResult } from "../../src/container/clean";
+import type { AgentTask, FileChange, IntakeEvent, Issue, Reviewer, RunResult, WorkItem } from "../../src/ports";
 
 const REPO = "sequeless/sequeless-home";
 const TARGET = "sequeless/sequeless-prototype";
@@ -958,5 +959,196 @@ describe("validateSpecFiles", () => {
     validateSpecFiles(files);
     expect(files).toEqual(copy);
     expect(() => validateSpecFiles([{ path: "docs/specs/x/README.md", content: "\u0000".repeat(10) }])).not.toThrow();
+  });
+});
+
+// ---------- S3: build half ----------
+
+const codeFiles = (): FileChange[] => [{ path: "src/App.java", content: "class App {}" }];
+
+type BuildOpts = Opts & {
+  reviewer?: Reviewer;
+  cleanRun?: (files: FileChange[]) => Promise<CleanRunResult>;
+};
+
+function setupBuild(o: BuildOpts = {}) {
+  const store = createMemoryStore();
+  const tracker = createFakeTracker({ issues: o.issues ?? [issue(1)] });
+  const agent = createFakeAgent(o.script ?? (() => okResult()));
+  const intake = createFakeIntake();
+  const flag = { stopped: o.stopped ?? false };
+  const errors: unknown[] = [];
+  const ciAccepted = vi.fn(o.ciAccepted ?? (async () => true));
+  let orch!: ReturnType<typeof createOrchestrator>;
+  const page = createFakePage({ ownerLogin: OWNER_LOGIN, items: () => orch.items() });
+  orch = createOrchestrator({
+    settings: { ...base, ...o.settings },
+    store,
+    tracker,
+    agent,
+    intake,
+    page: { isStopped: () => flag.stopped || page.isStopped() },
+    ciAccepted,
+    ...(o.reviewer !== undefined ? { reviewer: o.reviewer } : {}),
+    ...(o.cleanRun !== undefined ? { cleanRun: o.cleanRun } : {}),
+    onError: (e: unknown) => errors.push(e),
+  });
+  made.push(orch);
+  return { store, tracker, agent, intake, flag, errors, ciAccepted, page, orch };
+}
+
+const cleanPassWhenCodePresent = async (files: FileChange[]): Promise<CleanRunResult> =>
+  files.some((f) => f.path === "src/App.java") ? { kind: "ok", exitCode: 0 } : { kind: "error", exitCode: 1 };
+
+const passingReviewer: Reviewer = {
+  async review() {
+    return { verdict: "pass", notes: "" };
+  },
+};
+
+/** One spec run, then one code run per later call. */
+function specThenCode(script: Script = () => okResult(codeFiles())): Script {
+  let calls = 0;
+  return (t) => {
+    calls++;
+    return calls === 1 ? okResult() : script(t);
+  };
+}
+
+async function seedQueuedForBuild(store: ReturnType<typeof createMemoryStore>, id = "sequeless/sequeless-home#7") {
+  await store.create({
+    id,
+    issueRepo: REPO,
+    issueNumber: 7,
+    parentNumber: 1,
+    title: "task 1",
+    body: "",
+    targetRepo: TARGET,
+    state: "queued",
+    attempts: 0,
+    pinned: false,
+    prNumber: null,
+  });
+  await store.transition(id, "spec");
+  await store.transition(id, "queued_for_build", { prNumber: 99 });
+  await store.saveQueue([{ itemId: id, position: 0, pinned: false }]);
+}
+
+describe("S3: build half", () => {
+  it("takes a queued_for_build item through build and gates to ready with auto-merge on", async () => {
+    const env = setupBuild({ script: specThenCode(), reviewer: passingReviewer, cleanRun: cleanPassWhenCodePresent });
+    await env.orch.start();
+    await emit(env, opened(issue(1)));
+
+    const item = (await env.store.list())[0]!;
+    expect(item.state).toBe("ready");
+    expect(env.agent.tasks).toHaveLength(2);
+    expect(env.tracker.readyUps).toEqual([item.prNumber]);
+    expect(env.tracker.autoMerges).toEqual([item.prNumber]);
+    expect(env.tracker.pushes).toHaveLength(1);
+    expect(env.tracker.pushes[0]!.files.map((f) => f.path)).toEqual(["src/App.java"]);
+  });
+
+  it("blocks a code commit that changes a build file", async () => {
+    const cleanRun = vi.fn(cleanPassWhenCodePresent);
+    const env = setupBuild({
+      script: specThenCode(() => okResult([{ path: "pom.xml", content: "<project/>" }])),
+      reviewer: passingReviewer,
+      cleanRun,
+    });
+    await env.orch.start();
+    await emit(env, opened(issue(1)));
+
+    expect((await env.store.list())[0]!.state).toBe("blocked");
+    expect(cleanRun).not.toHaveBeenCalled();
+    expect(env.tracker.autoMerges).toEqual([]);
+  });
+
+  it("blocks when the tests pass before the code commit", async () => {
+    const env = setupBuild({
+      script: specThenCode(),
+      reviewer: passingReviewer,
+      cleanRun: async () => ({ kind: "ok", exitCode: 0 }),
+    });
+    await env.orch.start();
+    await emit(env, opened(issue(1)));
+
+    expect((await env.store.list())[0]!.state).toBe("blocked");
+    expect(env.tracker.autoMerges).toEqual([]);
+  });
+
+  it("blocks when the tests fail after the code commit", async () => {
+    const env = setupBuild({
+      script: specThenCode(),
+      reviewer: passingReviewer,
+      cleanRun: async () => ({ kind: "error", exitCode: 1 }),
+    });
+    await env.orch.start();
+    await emit(env, opened(issue(1)));
+
+    expect((await env.store.list())[0]!.state).toBe("blocked");
+    expect(env.tracker.autoMerges).toEqual([]);
+  });
+
+  it("sends the work back once on a reviewer send-back, then reaches ready", async () => {
+    let reviews = 0;
+    const reviewer: Reviewer = {
+      async review() {
+        reviews++;
+        return reviews === 1 ? { verdict: "send-back", notes: "fix it" } : { verdict: "pass", notes: "" };
+      },
+    };
+    const env = setupBuild({ script: specThenCode(), reviewer, cleanRun: cleanPassWhenCodePresent });
+    await env.orch.start();
+    await emit(env, opened(issue(1)));
+
+    const item = (await env.store.list())[0]!;
+    expect(item.state).toBe("ready");
+    expect(item.attempts).toBe(0);
+    expect(reviews).toBe(2);
+    expect(env.agent.tasks).toHaveLength(3);
+  });
+
+  it("does not start a build while the STOP file is present", async () => {
+    const env = setupBuild({ stopped: true, reviewer: passingReviewer, cleanRun: cleanPassWhenCodePresent });
+    await seedQueuedForBuild(env.store);
+    await env.orch.start();
+    await env.orch.idle();
+
+    expect((await env.store.get("sequeless/sequeless-home#7"))!.state).toBe("queued_for_build");
+    expect(env.agent.tasks).toEqual([]);
+  });
+
+  it("recovers an item found in build to queued_for_build on start", async () => {
+    const env = setupBuild({ stopped: true, reviewer: passingReviewer, cleanRun: cleanPassWhenCodePresent });
+    await seedQueuedForBuild(env.store);
+    await env.store.transition("sequeless/sequeless-home#7", "build");
+    await env.orch.start();
+
+    expect((await env.store.get("sequeless/sequeless-home#7"))!.state).toBe("queued_for_build");
+  });
+
+  it("records a merge and a revert", async () => {
+    const env = setupBuild({ script: specThenCode(), reviewer: passingReviewer, cleanRun: cleanPassWhenCodePresent });
+    await env.orch.start();
+    await emit(env, opened(issue(1)));
+
+    const item = (await env.store.list())[0]!;
+    expect(item.state).toBe("ready");
+    await env.orch.handleMerged(item.id);
+    expect((await env.store.get(item.id))!.state).toBe("merged");
+    expect(env.orch.merges()).toEqual([
+      { itemId: item.id, prNumber: item.prNumber, result: "merged", autoMergeEnabled: true },
+    ]);
+
+    await env.orch.handleReverted(item.id);
+    expect((await env.store.get(item.id))!.state).toBe("merged");
+    expect(env.orch.merges()).toHaveLength(2);
+    expect(env.orch.merges()[1]).toEqual({
+      itemId: item.id,
+      prNumber: item.prNumber,
+      result: "reverted",
+      autoMergeEnabled: false,
+    });
   });
 });
