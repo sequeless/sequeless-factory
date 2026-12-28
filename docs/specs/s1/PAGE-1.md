@@ -37,7 +37,7 @@ Code in `factory/src/page/page.ts`, port `Page` (existing). `createPage` also se
 - Only the owner login gets a page. The page holds no GitHub credential and never approves, merges or releases.
 - Issue and agent text is escaped and shown as plain text. The server sends `X-Content-Type-Options: nosniff` and a CSP of `default-src 'none'`.
 - No other route exists: they give 404 to the owner. No state-changing `GET`.
-- No passkey before S4. The page trusts the identity header; the port must be reachable only through `tailscale serve`.
+- No passkey before S6 (optional). The page trusts the identity header; the port must be reachable only through `tailscale serve`.
 
 ## Rollback
 Revert the PR and stop the page. Delete the STOP file by hand to allow runs again.

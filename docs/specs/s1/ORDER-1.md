@@ -35,7 +35,7 @@ Three modules in `factory/src/order`. They import only types from `core` and `po
 ## Limits
 - No I/O, no clock, no random value. No input is changed.
 - The functions never create HTML. Text stays plain text; the page and GitHub render it.
-- The order gives no permission (author ID, door rules and passkey do).
+- The order gives no permission (author ID, door rules and owner approval do).
 - Pin storage, Project writes and the hourly comparison belong to TRACK-1 and ORCH-1.
 
 ## Rollback
