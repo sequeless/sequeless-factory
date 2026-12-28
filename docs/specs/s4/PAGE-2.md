@@ -40,7 +40,11 @@ switch.
   - `serve` refuses (403) a request with a `Sec-Fetch-Site` header that is not
     `same-origin` or `none`, for every method, not only writes.
   - `listen` throws when the host is not loopback (`127.0.0.1`, `::1` or
-    `localhost`). The default host stays `127.0.0.1`.
+    `localhost`) or `0.0.0.0`. The default host stays `127.0.0.1`.
+    `0.0.0.0` is allowed for the container: Docker forwards a
+    loopback-published port to the container IP, so a loopback-only bind
+    inside the container would refuse it. The compose file publishes only on
+    the host loopback, and `serve` still refuses a foreign `Host` header.
 
 ## Limits
 
@@ -89,4 +93,5 @@ Invariants:
    `Host` gives 403; `127.0.0.1:<port>` and `localhost:<port>` give 200. A
    `Sec-Fetch-Site` of `cross-site` gives 403 for `GET /` and `POST /fetch`;
    `same-origin` gives 200.
-5. In local mode, `listen(0, "0.0.0.0")` rejects and `listen(0)` binds.
+5. In local mode, `listen(0, "192.0.2.1")` rejects and `listen(0)` and
+   `listen(0, "0.0.0.0")` bind.

@@ -172,7 +172,9 @@ async function main(): Promise<void> {
     onError: (err) => console.error("factory:", errorText(err)),
   });
 
-  await page.listen(PAGE_PORT, "127.0.0.1");
+  // 0.0.0.0, not loopback: Docker forwards a loopback-published port to the
+  // container IP, and the compose file limits host exposure to 127.0.0.1.
+  await page.listen(PAGE_PORT, "0.0.0.0");
   await orch.start();
   console.error(
     local

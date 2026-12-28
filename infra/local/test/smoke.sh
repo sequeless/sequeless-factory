@@ -59,7 +59,7 @@ else
   fail=1
 fi
 
-dockerfile="$(cd "$dir/.." && pwd)/factory/Dockerfile"
+dockerfile="$(cd "$dir/../.." && pwd)/factory/Dockerfile"
 check "factory/Dockerfile exists" test -f "$dockerfile"
 if [[ -f "$dockerfile" ]]; then
   check "Dockerfile has a factory target" grep -Eq 'AS factory' "$dockerfile"

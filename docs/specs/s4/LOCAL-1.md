@@ -63,6 +63,10 @@ and the owner steps to use them.
   them through `FACTORY_RUNNER_IMAGE` and `FACTORY_CLEAN_IMAGE`, defaulting
   to local tags the owner builds. Until then, fetches, the queue and the
   page work, but no run starts.
+- The sources use extensionless imports, which `tsc` leaves unchanged and
+  Node's ESM loader rejects. The Dockerfile rewrites relative imports in
+  `dist/` to add `.js` (or `/index.js`). Giving the sources explicit
+  extensions is the cleaner fix, for a later item.
 - The smoke test is static. It never starts a container. The live start is
   the owner check LOCAL-1-A2.
 

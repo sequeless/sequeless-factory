@@ -19,7 +19,11 @@ const IDENTITY_HEADER = "tailscale-user-login";
 const LOOPBACK_HOST = /^(127\.0\.0\.1|localhost|\[::1\])(:\d{1,5})?$/;
 
 /** Local mode: the listener binds only to one of these. */
-const LOOPBACK_BIND: ReadonlySet<string> = new Set(["127.0.0.1", "::1", "localhost"]);
+// Local mode binds loopback, or 0.0.0.0 inside a container: Docker forwards a
+// loopback-published port to the container IP, so a loopback-only bind there
+// would refuse it. The compose file publishes only on the host loopback, and
+// serve() still refuses a foreign Host header.
+const LOOPBACK_BIND: ReadonlySet<string> = new Set(["127.0.0.1", "::1", "localhost", "0.0.0.0"]);
 
 const HTML = "text/html; charset=utf-8";
 const TEXT = "text/plain; charset=utf-8";
@@ -231,7 +235,7 @@ export function createPage(o: PageOptions): PageServer {
 
     listen(port = PAGE_PORT, host = "127.0.0.1"): Promise<number> {
       if (local && !LOOPBACK_BIND.has(host)) {
-        return Promise.reject(new Error(`page: local mode listens on loopback only, not ${host}`));
+        return Promise.reject(new Error(`page: local mode listens on loopback (or 0.0.0.0 in a container) only, not ${host}`));
       }
       return new Promise((resolve, reject) => {
         const onError = (err: Error): void => reject(err);

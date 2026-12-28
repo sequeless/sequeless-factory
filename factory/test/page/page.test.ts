@@ -343,10 +343,11 @@ describe("local mode (PAGE-2)", () => {
     expect((await http(port, "POST", "/fetch", { "Sec-Fetch-Site": "none" })).status).toBe(200);
   });
 
-  it("refuses to listen on a non-loopback host", async () => {
+  it("refuses to listen on a non-loopback host, but allows 0.0.0.0 in a container", async () => {
     const page = makeLocal();
-    await expect(page.listen(0, "0.0.0.0")).rejects.toThrow();
+    await expect(page.listen(0, "192.0.2.1")).rejects.toThrow();
     expect(await page.listen(0)).toBeGreaterThan(0);
+    expect(await makeLocal().listen(0, "0.0.0.0")).toBeGreaterThan(0);
   });
 
   it("works over HTTP end to end: fetch, stop, resume with no header", async () => {
