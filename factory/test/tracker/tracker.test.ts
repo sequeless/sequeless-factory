@@ -190,7 +190,7 @@ function createFakeGitHub(opts: { missingPinnedField?: boolean } = {}) {
           return ok(200, hit.map((p) => ({ number: p.number, html_url: p.html_url, draft: true })));
         }
         const all = pulls
-          .filter((p) => p.repo === m[1])
+          .filter((p) => p.repo === m![1])
           .map((p) => ({
             number: p.number,
             html_url: p.html_url,
@@ -209,7 +209,7 @@ function createFakeGitHub(opts: { missingPinnedField?: boolean } = {}) {
           head,
           body,
           html_url: `https://github.com/${m[1]}/pull/${number}`,
-          repo: m[1],
+          repo: m[1]!,
           state: "open",
           merged: false,
           sha: `sha-${number}`,

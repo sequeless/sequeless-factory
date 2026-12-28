@@ -43,8 +43,8 @@ come back from the PR head.
      item whose `prNumber` it is. The decision is:
      - merged PR, item `ready` → `merged`;
      - closed, not merged, item `ready` → `blocked` (the owner closed the PR);
-     - item in `spec`, `queued_for_build`, `build` or `gates`, and the PR has
-       spec files → `restoreSpec` with those files;
+     - open, unmerged PR, item in `spec`, `queued_for_build`, `build` or
+       `gates`, and the PR has spec files → `restoreSpec` with those files;
      - anything else (open PR, item in another state, PR number mismatch, no
        item, no spec files) → `none`. The CI result never changes an item: CI
        decides, not the fetch.
@@ -118,10 +118,10 @@ Invariants:
 
 1. `decidePrAction` gives `merged` only for a merged PR and a `ready` item
    with that `prNumber`; `blocked` only for a closed, unmerged PR and a
-   `ready` item; `restoreSpec` only for an in-flight item (`spec`,
-   `queued_for_build`, `build`, `gates`) with that `prNumber` and a non-empty
-   `specFiles`; `none` in every other case, including a CI failure on an open
-   PR.
+   `ready` item; `restoreSpec` only for an open, unmerged PR, an in-flight
+   item (`spec`, `queued_for_build`, `build`, `gates`) with that `prNumber`
+   and a non-empty `specFiles`; `none` in every other case, including a CI
+   failure on an open PR or a merged or closed PR for an in-flight item.
 2. `fetch()` enqueues each new issue/comment event once, using the intake
    rules and the receiver's keys. A second fetch returns `eventsAdded: 0` and
    fires no `merged`/`blocked` callback again.
