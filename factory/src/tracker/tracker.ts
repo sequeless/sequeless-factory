@@ -10,6 +10,11 @@ export interface TrackerOptions {
   projectNumber: number;
   /** The bot account. Only sub-issues that it made are reused. */
   botId: number;
+  /**
+   * The target repository of the factory's PRs. markReady and enableAutoMerge need it, because the port
+   * gives only a PR number. Optional for the read and spec paths; those calls refuse without it.
+   */
+  targetRepo?: string;
 }
 
 const PER_PAGE = 100;
@@ -52,6 +57,10 @@ const CLEAR_FIELD = `mutation($input: ClearProjectV2ItemFieldValueInput!) {
 const DELETE_ITEM = `mutation($input: DeleteProjectV2ItemInput!) {
   deleteProjectV2Item(input: $input) { deletedItemId }
 }`;
+// The merge method is the repository default. The factory picks none.
+const ENABLE_AUTO_MERGE = `mutation($input: EnablePullRequestAutoMergeInput!) {
+  enablePullRequestAutoMerge(input: $input) { pullRequest { number } }
+}`;
 
 // Shapes of the GitHub payloads that the adapter reads. Checked by status, not by schema.
 interface GhIssue {
@@ -73,6 +82,7 @@ interface GhComment {
 interface GhPull {
   number: number;
   html_url: string;
+  node_id: string;
 }
 interface GhProjectNode {
   id: string;
@@ -174,7 +184,7 @@ function firstMessage(errors: { message: string }[] | undefined): string {
 }
 
 export function createTracker(o: TrackerOptions): Tracker {
-  const { client, org, projectNumber, botId } = o;
+  const { client, org, projectNumber, botId, targetRepo } = o;
 
   // ---- REST -------------------------------------------------------------
 
@@ -217,6 +227,18 @@ export function createTracker(o: TrackerOptions): Tracker {
       throw new TrackerError(`GitHub answered ${res.status} to GET ${path}`, res.status);
     }
     return (res.data as { object: { sha: string } }).object.sha;
+  }
+
+  /** The REST path of a branch ref, for a PATCH. Each segment of the branch name is encoded. */
+  function branchRefPath(repo: string, branch: string): string {
+    return `/repos/${repo}/git/refs/heads/${branch.split("/").map(encodeURIComponent).join("/")}`;
+  }
+
+  function requireTargetRepo(prNumber: number): string {
+    if (targetRepo === undefined) {
+      throw new TrackerError(`the tracker has no targetRepo, so it cannot change PR #${prNumber}`);
+    }
+    return targetRepo;
   }
 
   async function defaultBranch(repo: string): Promise<string> {
@@ -477,6 +499,44 @@ export function createTracker(o: TrackerOptions): Tracker {
 
     async comment(repo, issueNumber, body) {
       await call({ method: "POST", path: `/repos/${repo}/issues/${issueNumber}/comments`, body: { body } });
+    },
+
+    async pushFilesToPr(a) {
+      const repo = a.targetRepo;
+      // The branch must exist: the spec run opened the draft PR on it.
+      const head = await branchSha(repo, a.branch);
+      if (head === undefined) throw new TrackerError(`branch ${a.branch} of ${repo} was not found`);
+
+      // base_tree keeps the files of the spec commit. Without it the commit would delete them.
+      const tree = (await call({
+        method: "POST",
+        path: `/repos/${repo}/git/trees`,
+        body: {
+          base_tree: head,
+          tree: a.files.map((f) => ({ path: f.path, mode: "100644", type: "blob", content: f.content })),
+        },
+      })) as { sha: string };
+      const commit = (await call({
+        method: "POST",
+        path: `/repos/${repo}/git/commits`,
+        body: { message: a.message, tree: tree.sha, parents: [head] },
+      })) as { sha: string };
+      await call({ method: "PATCH", path: branchRefPath(repo, a.branch), body: { sha: commit.sha } });
+    },
+
+    async markReady(prNumber) {
+      const repo = requireTargetRepo(prNumber);
+      await call({ method: "PATCH", path: `/repos/${repo}/pulls/${prNumber}`, body: { draft: false } });
+    },
+
+    async enableAutoMerge(prNumber) {
+      const repo = requireTargetRepo(prNumber);
+      // auto-merge takes the PR's node ID, not its number.
+      const pr = (await call({ method: "GET", path: `/repos/${repo}/pulls/${prNumber}` })) as GhPull;
+      const res = await graphql(ENABLE_AUTO_MERGE, { input: { pullRequestId: pr.node_id } });
+      if (res.errors !== undefined && res.errors.length > 0) {
+        throw new TrackerError(`GitHub refused auto-merge for PR #${prNumber}: ${firstMessage(res.errors)}`);
+      }
     },
   };
 

@@ -5,14 +5,19 @@
 //   FACTORY_GITHUB_TOKEN_FILE      the bot token, in a file with mode 600
 //   FACTORY_WEBHOOK_SECRET_FILE    the webhook secret, in a file with mode 600
 //   FACTORY_RUNNER_IMAGE           the runner image (AGENT-1)
+//   FACTORY_CLEAN_IMAGE            the clean test image (CONT-1), with no credential in it
+//   FACTORY_CLEAN_COMMAND          optional, a JSON array of strings, default ["npm","test"]
 //   FACTORY_PROXY_URL              the egress proxy URL that the runner may reach
 //   FACTORY_STATE_DIR              optional, default ./state (SQLite file and the STOP file)
 //   FACTORY_WEBHOOK_PORT           optional, default 8443
-import { readFileSync, statSync } from "node:fs";
-import { join, resolve } from "node:path";
-import { createDockerClient, createOpencodeAgent, execFileRunner } from "./agent";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve, sep } from "node:path";
+import { createDockerClient, createOpencodeAgent, execFileRunner, type DockerClient } from "./agent";
+import { runCleanContainer, type CleanRunResult } from "./container/clean";
 import { loadSettings } from "./core/settings";
 import { rulesFromSettings } from "./intake/rules";
+import type { FileChange, Reviewer } from "./ports";
 import { createOrchestrator, type Orchestrator } from "./orchestrator";
 import { createSqliteStore } from "./orchestrator/sqlite-store";
 import { createWebhookIntake } from "./orchestrator/webhook";
@@ -20,6 +25,7 @@ import { createPage, PAGE_PORT } from "./page/page";
 import { createFetchGitHubClient, createTracker } from "./tracker";
 
 const DEFAULT_WEBHOOK_PORT = 8443;
+const DEFAULT_CLEAN_COMMAND: readonly string[] = ["npm", "test"];
 
 function requireEnv(name: string): string {
   const value = process.env[name];
@@ -38,6 +44,49 @@ function readSecretFile(path: string): string {
 }
 
 const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+
+/** The clean command, from FACTORY_CLEAN_COMMAND (a JSON array of strings) or the default. */
+function cleanCommand(): string[] {
+  const raw = process.env.FACTORY_CLEAN_COMMAND;
+  if (raw === undefined || raw.trim() === "") return [...DEFAULT_CLEAN_COMMAND];
+  const parsed: unknown = JSON.parse(raw);
+  if (!Array.isArray(parsed) || parsed.length === 0 || !parsed.every((s) => typeof s === "string")) {
+    throw new Error("FACTORY_CLEAN_COMMAND must be a JSON array of strings");
+  }
+  return parsed as string[];
+}
+
+/**
+ * The orchestrator's cleanRun: stages the files in a fresh directory under the state dir, then runs the clean
+ * container on that directory (CONT-1). The paths come from the agent, so each one must stay inside the directory.
+ */
+function makeCleanRun(o: {
+  docker: DockerClient;
+  image: string;
+  stateDir: string;
+  command: readonly string[];
+}): (files: FileChange[]) => Promise<CleanRunResult> {
+  return async (files) => {
+    const dir = mkdtempSync(join(o.stateDir, "clean-"));
+    try {
+      for (const f of files) {
+        const target = resolve(dir, f.path);
+        if (!target.startsWith(dir + sep)) return { kind: "error", exitCode: null };
+        mkdirSync(dirname(target), { recursive: true });
+        writeFileSync(target, f.content, "utf8");
+      }
+      return await runCleanContainer(
+        { name: `factory-clean-${randomUUID()}`, image: o.image, mountDir: dir, command: o.command },
+        async (argv, x) => {
+          const r = await o.docker.exec([...argv], { stdin: "", timeoutMs: x.timeoutMs });
+          return { exitCode: r.exitCode, timedOut: r.timedOut };
+        },
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+}
 
 async function main(): Promise<void> {
   if (process.env.FACTORY_LIVE !== "1") {
@@ -59,12 +108,18 @@ async function main(): Promise<void> {
     org: settings.org,
     projectNumber: settings.projectNumber,
     botId: settings.botId,
+    targetRepo: settings.targetRepo,
   });
+  const docker = createDockerClient(execFileRunner);
   const agent = createOpencodeAgent({
-    docker: createDockerClient(execFileRunner),
+    docker,
     image: requireEnv("FACTORY_RUNNER_IMAGE"),
     proxyUrl: requireEnv("FACTORY_PROXY_URL"),
   });
+  // The reviewer (REV-1) needs a review model client, which this entry point does not wire yet. The build half
+  // needs a reviewer: without one the orchestrator would pass every review and turn on auto-merge. So it is armed
+  // only when a reviewer is set here, and it stays off until then. A queued_for_build item then waits, as in S1.
+  const reviewer: Reviewer | undefined = undefined;
   const intake = createWebhookIntake({
     secret: readSecretFile(requireEnv("FACTORY_WEBHOOK_SECRET_FILE")),
     rules: rulesFromSettings(settings),
@@ -88,12 +143,24 @@ async function main(): Promise<void> {
     page,
     // S1 has no CI gate yet. The factory's own spec check is the only gate here. S2 replaces this.
     ciAccepted: async () => true,
+    ...(reviewer !== undefined
+      ? {
+          reviewer,
+          cleanRun: makeCleanRun({
+            docker,
+            image: requireEnv("FACTORY_CLEAN_IMAGE"),
+            stateDir,
+            command: cleanCommand(),
+          }),
+        }
+      : {}),
     onError: (err) => console.error("factory:", errorText(err)),
   });
 
   await page.listen(PAGE_PORT, "127.0.0.1");
   await orch.start();
   console.error(`factory: running. Webhook on port ${webhookPort}, private page on ${PAGE_PORT}.`);
+  if (reviewer === undefined) console.error("factory: the build half is off: no reviewer is wired (REV-1).");
 
   let closing = false;
   const shutdown = async (): Promise<void> => {
