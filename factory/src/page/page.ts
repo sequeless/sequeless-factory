@@ -1,10 +1,12 @@
-// The private page: the queue for the owner, and the stop switch. It serves HTTP behind
-// `tailscale serve`, which sets the identity header. It holds no GitHub credential.
+// The private page: the queue for the owner, and the stop switch. In gcp mode it serves HTTP
+// behind `tailscale serve`, which sets the identity header. In local mode it serves only on
+// loopback, with no identity header. It holds no GitHub credential.
 import { existsSync } from "node:fs";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { dirname } from "node:path";
+import type { FactoryMode } from "../core/settings";
 import type { Agent, Page, PageRequest, PageResponse, WorkItem } from "../ports";
 
 /** The default port of the HTTP listener. `tailscale serve` forwards to it. */
@@ -12,6 +14,12 @@ export const PAGE_PORT = 8088;
 
 /** Set by `tailscale serve` to the login of the tailnet user. Only exactly one value counts. */
 const IDENTITY_HEADER = "tailscale-user-login";
+
+/** Local mode: the Host header must name the loopback address, with an optional port. */
+const LOOPBACK_HOST = /^(127\.0\.0\.1|localhost|\[::1\])(:\d{1,5})?$/;
+
+/** Local mode: the listener binds only to one of these. */
+const LOOPBACK_BIND: ReadonlySet<string> = new Set(["127.0.0.1", "::1", "localhost"]);
 
 const HTML = "text/html; charset=utf-8";
 const TEXT = "text/plain; charset=utf-8";
@@ -29,6 +37,10 @@ export interface PageOptions {
   items: () => Promise<WorkItem[]>;
   stopFile: string;
   agent: Pick<Agent, "killAll">;
+  /** Default "gcp". In local mode the identity header is ignored. */
+  mode?: FactoryMode;
+  /** Local mode only. Returns one plain-text line about the fetch. */
+  fetchNow?: () => Promise<string>;
 }
 
 /** The Page port, plus the HTTP listener lifecycle. */
@@ -80,10 +92,13 @@ function renderItem(it: WorkItem): string {
   );
 }
 
-function queuePage(items: readonly WorkItem[]): string {
+function queuePage(items: readonly WorkItem[], withFetch: boolean): string {
   const list =
     items.length === 0 ? "<p>queue is empty</p>" : `<ol>\n${items.map(renderItem).join("\n")}\n</ol>`;
   const controls = [
+    ...(withFetch
+      ? ['<form method="post" action="/fetch"><button type="submit">Fetch now</button></form>']
+      : []),
     '<form method="post" action="/stop"><button type="submit">Stop all work</button></form>',
     '<form method="post" action="/resume"><button type="submit">Allow runs again</button></form>',
   ].join("\n");
@@ -109,14 +124,25 @@ function identityOf(req: IncomingMessage): string | undefined {
 }
 
 /**
- * Browsers send Sec-Fetch-Site on each request. A state change that comes from another site
- * (a page the owner visits) is refused. A request with no such header is not a browser's
- * cross-site form post, so it is judged by the identity header alone.
+ * Browsers send Sec-Fetch-Site on each request. A request from another site (a page the owner
+ * visits) is refused. A request with no such header is not a browser's cross-site request, so
+ * the other checks judge it alone.
  */
-function isCrossSiteWrite(req: IncomingMessage): boolean {
-  if (req.method === "GET" || req.method === "HEAD") return false;
+function isForeignSite(req: IncomingMessage): boolean {
   const site = req.headers["sec-fetch-site"];
   return site !== undefined && site !== "same-origin" && site !== "none";
+}
+
+/** Gcp mode: a state change that comes from another site (a page the owner visits) is refused. */
+function isCrossSiteWrite(req: IncomingMessage): boolean {
+  if (req.method === "GET" || req.method === "HEAD") return false;
+  return isForeignSite(req);
+}
+
+/** Local mode: the Host header must be a loopback name. A missing Host is refused. */
+function hasLoopbackHost(req: IncomingMessage): boolean {
+  const host = req.headers.host;
+  return host !== undefined && LOOPBACK_HOST.test(host);
 }
 
 function send(res: ServerResponse, status: number, contentType: string, body: string): void {
@@ -133,13 +159,23 @@ export function createPage(o: PageOptions): PageServer {
     throw new Error("page: ownerLogin must be a non-empty string");
   }
   const { ownerLogin, items, stopFile, agent } = o;
+  const local = (o.mode ?? "gcp") === "local";
+  // Fetch exists only in local mode, and only when the caller gives a fetch.
+  const fetchNow = local ? o.fetchNow : undefined;
 
   async function handle(r: PageRequest): Promise<PageResponse> {
-    // The identity check runs first. A refused request never reaches a route.
-    if (!r.login || r.login !== ownerLogin) return { status: 403, contentType: TEXT, body: "" };
+    // In gcp mode the identity check runs first. A refused request never reaches a route.
+    // In local mode serve() has already checked the listener, the Host and the site.
+    if (!local && (!r.login || r.login !== ownerLogin)) {
+      return { status: 403, contentType: TEXT, body: "" };
+    }
 
     if (r.method === "GET" && r.path === "/") {
-      return { status: 200, contentType: HTML, body: queuePage(await items()) };
+      const withFetch = fetchNow !== undefined;
+      return { status: 200, contentType: HTML, body: queuePage(await items(), withFetch) };
+    }
+    if (fetchNow && r.method === "POST" && r.path === "/fetch") {
+      return { status: 200, contentType: HTML, body: noticePage(await fetchNow()) };
     }
     if (r.method === "POST" && r.path === "/stop") {
       // The file is written before the kill. The orchestrator reads it before each run starts.
@@ -163,7 +199,12 @@ export function createPage(o: PageOptions): PageServer {
     const target = req.url ?? "/";
     const q = target.indexOf("?");
     const path = q === -1 ? target : target.slice(0, q);
-    if (isCrossSiteWrite(req)) {
+    // Local mode refuses any request from another site, reads included.
+    // Gcp mode refuses only writes from another site.
+    const refused = local
+      ? !hasLoopbackHost(req) || isForeignSite(req)
+      : isCrossSiteWrite(req);
+    if (refused) {
       send(res, 403, TEXT, "");
       return;
     }
@@ -177,7 +218,9 @@ export function createPage(o: PageOptions): PageServer {
     send(res, r.status, r.contentType, r.body);
   }
 
-  const server: Server = createServer((req, res) => {
+  // Local mode lets a request with no Host reach serve(), which refuses it with 403. Node would
+  // otherwise answer 400 itself. Gcp mode keeps Node's default.
+  const server: Server = createServer({ requireHostHeader: !local }, (req, res) => {
     serve(req, res).catch(() => res.destroy());
   });
 
@@ -187,6 +230,9 @@ export function createPage(o: PageOptions): PageServer {
     isStopped: () => existsSync(stopFile),
 
     listen(port = PAGE_PORT, host = "127.0.0.1"): Promise<number> {
+      if (local && !LOOPBACK_BIND.has(host)) {
+        return Promise.reject(new Error(`page: local mode listens on loopback only, not ${host}`));
+      }
       return new Promise((resolve, reject) => {
         const onError = (err: Error): void => reject(err);
         server.once("error", onError);
