@@ -938,7 +938,7 @@ describe("validateSpecFiles", () => {
     ["two READMEs", [...goodFiles(), { path: "docs/specs/two/README.md", content: goodFiles()[0]!.content }]],
     ["a README outside docs/specs", [{ path: "README.md", content: goodFiles()[0]!.content }]],
     ["no yaml block", [{ path: "docs/specs/demo/README.md", content: "# Title\n\ntext\n" }]],
-    ["an unknown kind", [{ path: "docs/specs/demo/README.md", content: goodFiles()[0]!.content.replace("kind: test", "kind: tla") }]],
+    ["an unknown kind", [{ path: "docs/specs/demo/README.md", content: goodFiles()[0]!.content.replace("kind: test", "kind: bogus") }]],
   ] as Array<[string, FileChange[]]>)("rejects %s", (_n, files) => {
     expect(validateSpecFiles(files).length).toBeGreaterThan(0);
   });
