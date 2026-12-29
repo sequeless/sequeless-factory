@@ -35,6 +35,10 @@ example that must fail; the rule below is what makes the promise have teeth.
   - `brokenExampleFails(result)` is the broken-example rule: true only when the
     checker completed and rejected the example (`kind` is `error` with a non-null
     `exitCode`). An `ok`, a `timeout` or an exec error does not count.
+  - `formalFilesOf(files)` and `brokenExampleFilesOf(files)` pick the formal files
+    out of a spec's files: a path `docs/specs/<name>/formal/<base>.jml` or
+    `docs/specs/<name>/formal/<base>.tla` is a formal file of the matching kind. A
+    base that ends in `Broken` is a broken example; the others are formal checks.
 
 ## Limits
 - The container image is not built by this item. The image provides `jml` and
@@ -93,6 +97,14 @@ export async function runFormalCheck(
   exec: FormalExec,
 ): Promise<FormalRunResult>;
 export function brokenExampleFails(result: FormalRunResult): boolean;
+
+export interface FormalFile {
+  kind: FormalCheckKind;
+  file: FileChange;
+}
+
+export function formalFilesOf(files: readonly FileChange[]): FormalFile[];
+export function brokenExampleFilesOf(files: readonly FileChange[]): FormalFile[];
 ```
 
 Invariants:
@@ -112,3 +124,7 @@ Invariants:
    give false.
 6. Each function is pure or exec-injected. It does not change its input and imports
    no `child_process`.
+7. `formalFilesOf` returns, in input order, each file whose path matches
+   `docs/specs/<name>/formal/<base>.jml` or `.tla` and whose base does not end in
+   `Broken`, with `kind` `jml` or `tla` to match the extension. `brokenExampleFilesOf`
+   returns the same matches whose base ends in `Broken`. Other paths give nothing.

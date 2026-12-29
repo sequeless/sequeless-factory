@@ -3,13 +3,16 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   brokenExampleFails,
+  brokenExampleFilesOf,
   buildFormalCheckArgv,
   buildFormalCheckEnv,
+  formalFilesOf,
   runFormalCheck,
   type FormalCheckOptions,
   type FormalExec,
   type FormalRunResult,
 } from "../../src/formal";
+import type { FileChange } from "../../src/ports";
 
 const jmlOpts: FormalCheckOptions = {
   kind: "jml",
@@ -110,6 +113,35 @@ describe("runFormalCheck", () => {
     expect(exec).toHaveBeenCalledWith(expect.any(Array), { timeoutMs: 60 * 60_000 });
     await runFormalCheck({ ...jmlOpts, timeoutMin: 2 }, exec);
     expect(exec).toHaveBeenLastCalledWith(expect.any(Array), { timeoutMs: 2 * 60_000 });
+  });
+});
+
+describe("formalFilesOf / brokenExampleFilesOf", () => {
+  const files: FileChange[] = [
+    { path: "docs/specs/demo/README.md", content: "# Spec demo" },
+    { path: "docs/specs/demo/formal/Check.tla", content: "---- MODULE Check ----" },
+    { path: "docs/specs/demo/formal/Check.jml", content: "class Check {}" },
+    { path: "docs/specs/demo/formal/CheckBroken.tla", content: "---- MODULE CheckBroken ----" },
+    { path: "docs/specs/demo/other/Other.tla", content: "---- MODULE Other ----" },
+    { path: "factory/test/demo.test.ts", content: "// test\n" },
+  ];
+
+  it("returns the formal checks with their kind, in input order", () => {
+    expect(formalFilesOf(files)).toEqual([
+      { kind: "tla", file: files[1] },
+      { kind: "jml", file: files[2] },
+    ]);
+  });
+
+  it("returns only the broken examples for brokenExampleFilesOf", () => {
+    expect(brokenExampleFilesOf(files)).toEqual([{ kind: "tla", file: files[3] }]);
+  });
+
+  it("does not change its input", () => {
+    const copy = structuredClone(files);
+    formalFilesOf(files);
+    brokenExampleFilesOf(files);
+    expect(files).toEqual(copy);
   });
 });
 
