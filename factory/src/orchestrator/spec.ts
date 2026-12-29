@@ -6,7 +6,7 @@ import type { FileChange, WorkItem } from "../ports";
 const SPEC_README = /^docs\/specs\/[^/]+\/README\.md$/;
 /** A yaml line `kind: value`, with an optional list dash. The value keeps any leading white space. */
 const KIND_LINE = /^\s*(?:-\s+)?kind:(.*)$/;
-const KINDS: ReadonlySet<string> = new Set(["test", "owner"]);
+const KINDS: ReadonlySet<string> = new Set(["test", "owner", "jml", "tla"]);
 
 /**
  * Checks the files that an agent returned. The result lists the errors; an empty list means valid.
@@ -98,7 +98,7 @@ export function specPrompt(item: Pick<WorkItem, "id" | "title" | "body">, target
     "Write the spec for one work item of the factory.",
     'Answer with one JSON object: {"files": [{"path": string, "content": string}], "log": string}.',
     "Put the spec in docs/specs/<name>/README.md, in the spec format: a title, then one yaml block with the checks.",
-    "Each check has an id, a says sentence, a kind (test or owner) and targets. Write at least one kind: test check.",
+    "Each check has an id, a says sentence, a kind (test, owner, jml or tla) and targets. Write at least one kind: test check.",
     "Put each acceptance test at the path where the build runs it. Do not write under .github/.",
     `Target repository: ${targetRepo}`,
     `Work item: ${item.id}`,
