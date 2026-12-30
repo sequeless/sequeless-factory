@@ -2,10 +2,12 @@
 //
 // Every pass (an event, a run end, a reconcile, the start) runs under one lock, so two passes never
 // interleave. A run is not awaited under the lock: its end takes the lock later.
+import { rejectsJmlAssume } from "../code/jml";
 import { checkCodeCommit } from "../code/rules";
 import type { CleanRunResult } from "../container/clean";
 import type { LiveSettings } from "../core/settings";
 import { usesSlot, type ItemState } from "../core/states";
+import { brokenExampleFails, brokenExampleFilesOf, formalFilesOf, type FormalRunResult } from "../formal";
 import { createFetch } from "../intake/fetch";
 import { createPoller } from "../intake/poll";
 import { commentHasEffect, evaluate, rulesFromSettings, type IntakeRules } from "../intake/rules";
@@ -51,6 +53,11 @@ export interface OrchestratorDeps {
   reviewer?: Reviewer;
   /** The clean container for one set of staged files (CONT-1). The build half is armed only when this is given. */
   cleanRun?: (files: FileChange[]) => Promise<CleanRunResult>;
+  /**
+   * One formal check (S5): a formal file of the spec, or a broken example (FORMAL-1). The formal checks run only when
+   * this is given, as with cleanRun. main.ts does not give it yet: the formal-check image does not exist.
+   */
+  formalRun?: (file: FileChange) => Promise<FormalRunResult>;
   /** Default: one hour. */
   reconcileIntervalMs?: number;
   /** Called for each failure that the orchestrator does not rethrow. Default: console.error. */
@@ -87,7 +94,7 @@ export interface Orchestrator {
 /** A run takes an item in `spec` (a spec run) or in `build` (a build run). */
 type RunPhase = "spec" | "build";
 
-type FailReason = "timeout" | "error" | "invalid" | "code" | "lost-spec" | "tests" | "review";
+type FailReason = "timeout" | "error" | "invalid" | "code" | "lost-spec" | "tests" | "formal" | "review";
 
 const FAIL_TEXT: Record<FailReason, string> = {
   timeout: "the run timed out",
@@ -97,6 +104,7 @@ const FAIL_TEXT: Record<FailReason, string> = {
   "lost-spec":
     "the spec files of this item are not known to this process, so the tests cannot be checked. Comment on this issue to queue it again",
   tests: "the tests did not fail before the code commit and pass after it in the clean container",
+  formal: "the formal checks did not pass",
   review: "the reviewer sent the code commit back a second time",
 };
 
@@ -114,6 +122,7 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
   const rules: IntakeRules = rulesFromSettings(settings);
   const poller = createPoller({ tracker, store, rules, intervalMs: interval, onError: report });
   const cleanRun = deps.cleanRun;
+  const formalRun = deps.formalRun;
   const reviewer: Reviewer = deps.reviewer ?? { review: async () => ({ verdict: "pass", notes: "" }) };
   /** Local mode: no receiver and no hourly comparison. GitHub is read by the fetch, when the owner asks. */
   const local = settings.mode === "local";
@@ -473,9 +482,9 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
   }
 
   /**
-   * A build run that produced files: the rules, the push, the fail-before and pass-after runs in the clean
-   * container, the review, then the gates. An error before the gates is an attempt failure; an error in
-   * the gates blocks the item.
+   * A build run that produced files: the rules, the JML rule, the push, the fail-before and pass-after runs in the
+   * clean container, the formal checks (when armed), the review, then the gates. An error before the gates is an
+   * attempt failure; an error in the gates blocks the item.
    */
   async function finishBuild(item: WorkItem, files: FileChange[]): Promise<void> {
     if (files.length === 0 || files.some((f) => typeof f.path !== "string" || typeof f.content !== "string")) {
@@ -489,6 +498,12 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
     const check = checkCodeCommit(specPaths, files.map((f) => f.path));
     if (!check.ok) {
       report(check.violations.join("\n"));
+      return attemptFailed(item, "code");
+    }
+    // JML (S5): an agent-supplied Java file with a JML assume is rejected before anything is pushed.
+    const jml = files.find((f) => rejectsJmlAssume(f.path, f.content));
+    if (jml !== undefined) {
+      report(`a JML assume in ${jml.path}`);
       return attemptFailed(item, "code");
     }
     if (spec === undefined) return attemptFailed(item, "lost-spec");
@@ -508,6 +523,25 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
     if (before.kind === "ok") return attemptFailed(item, "tests");
     const after = await cleanRun([...spec, ...files]);
     if (after.kind !== "ok") return attemptFailed(item, "tests");
+
+    // The formal checks (S5), armed only with formalRun. Each formal file must run ok; each broken example must
+    // fail as the checker rejects it. An error from formalRun is reported and counts as a check that did not pass.
+    if (formalRun !== undefined) {
+      const check = async (file: FileChange): Promise<FormalRunResult> => {
+        try {
+          return await formalRun(file);
+        } catch (err) {
+          report(err);
+          return { kind: "error", exitCode: null };
+        }
+      };
+      for (const f of formalFilesOf(spec)) {
+        if ((await check(f.file)).kind !== "ok") return attemptFailed(item, "formal");
+      }
+      for (const b of brokenExampleFilesOf(spec)) {
+        if (!brokenExampleFails(await check(b.file))) return attemptFailed(item, "formal");
+      }
+    }
 
     // The one send-back: it returns the item to queued_for_build and counts no attempt.
     const used = sendBacks.get(item.id) ?? 0;

@@ -16,7 +16,7 @@ checks:
 The S2 code (GATE-1, GATE-2, GATE-3) judges the target repository, but it changes nothing there.
 Three things must exist on GitHub before the gate can pass, and only the owner can do them:
 the branch protection, the pinned workflows, and the token permission. The spec
-(docs/specs/software-factory.md, section S2) says the gate check program has read access only,
+(`docs/specs/software-factory.md` in `sequeless-home`, section S2) says the gate check program has read access only,
 so every write below is an owner step.
 
 ## Steps

@@ -13,6 +13,7 @@ import { createReceiver } from "../../src/intake/receiver";
 import { rulesFromSettings } from "../../src/intake/rules";
 import { createOrchestrator, validateSpecFiles } from "../../src/orchestrator";
 import type { CleanRunResult } from "../../src/container/clean";
+import type { FormalRunResult } from "../../src/formal";
 import type { AgentTask, FileChange, IntakeEvent, Issue, Reviewer, RunResult, WorkItem } from "../../src/ports";
 
 const REPO = "sequeless/sequeless-home";
@@ -938,7 +939,7 @@ describe("validateSpecFiles", () => {
     ["two READMEs", [...goodFiles(), { path: "docs/specs/two/README.md", content: goodFiles()[0]!.content }]],
     ["a README outside docs/specs", [{ path: "README.md", content: goodFiles()[0]!.content }]],
     ["no yaml block", [{ path: "docs/specs/demo/README.md", content: "# Title\n\ntext\n" }]],
-    ["an unknown kind", [{ path: "docs/specs/demo/README.md", content: goodFiles()[0]!.content.replace("kind: test", "kind: tla") }]],
+    ["an unknown kind", [{ path: "docs/specs/demo/README.md", content: goodFiles()[0]!.content.replace("kind: test", "kind: bogus") }]],
   ] as Array<[string, FileChange[]]>)("rejects %s", (_n, files) => {
     expect(validateSpecFiles(files).length).toBeGreaterThan(0);
   });
@@ -970,6 +971,7 @@ const codeFiles = (): FileChange[] => [{ path: "src/App.java", content: "class A
 type BuildOpts = Opts & {
   reviewer?: Reviewer;
   cleanRun?: (files: FileChange[]) => Promise<CleanRunResult>;
+  formalRun?: (file: FileChange) => Promise<FormalRunResult>;
 };
 
 function setupBuild(o: BuildOpts = {}) {
@@ -993,6 +995,7 @@ function setupBuild(o: BuildOpts = {}) {
     ciAccepted,
     ...(o.reviewer !== undefined ? { reviewer: o.reviewer } : {}),
     ...(o.cleanRun !== undefined ? { cleanRun: o.cleanRun } : {}),
+    ...(o.formalRun !== undefined ? { formalRun: o.formalRun } : {}),
     onError: (e: unknown) => errors.push(e),
   });
   made.push(orch);
@@ -1276,5 +1279,116 @@ describe("S4: local mode", () => {
     expect(env.agent.tasks).toHaveLength(1);
     expect(env.agent.tasks[0]!.prompt).toContain("# Spec demo");
     expect(env.tracker.readyUps).toEqual([99]);
+  });
+});
+
+// ---------- S5: formal checks and the JML assume rule ----------
+
+function goodFilesWithFormal(name = "demo"): FileChange[] {
+  return [
+    ...goodFiles(name),
+    { path: `docs/specs/${name}/formal/Check.tla`, content: "---- MODULE Check ----" },
+    { path: `docs/specs/${name}/formal/CheckBroken.tla`, content: "---- MODULE CheckBroken ----" },
+  ];
+}
+
+const formalPass = async (file: FileChange): Promise<FormalRunResult> =>
+  /Broken\.(tla|jml)$/.test(file.path) ? { kind: "error", exitCode: 1 } : { kind: "ok", exitCode: 0 };
+
+/** First call: a spec with formal files. Later calls: the code files. */
+function specWithFormalThenCode(): Script {
+  let calls = 0;
+  return () => {
+    calls++;
+    return calls === 1 ? okResult(goodFilesWithFormal()) : okResult(codeFiles());
+  };
+}
+
+describe("S5: formal checks and the JML assume rule", () => {
+  it("blocks a code commit that puts a JML assume in a Java file, before any push", async () => {
+    const cleanRun = vi.fn(cleanPassWhenCodePresent);
+    const env = setupBuild({
+      script: specThenCode(() => okResult([{ path: "src/App.java", content: "/*@ assume x > 0; @*/\nclass App {}" }])),
+      reviewer: passingReviewer,
+      cleanRun,
+    });
+    await env.orch.start();
+    await emit(env, opened(issue(1, { body: tasks(1) })));
+
+    expect((await env.store.list())[0]!.state).toBe("blocked");
+    expect(cleanRun).not.toHaveBeenCalled();
+    expect(env.tracker.pushes).toEqual([]);
+    expect(env.tracker.autoMerges).toEqual([]);
+  });
+
+  it("reaches ready when each formal file passes and each broken example fails", async () => {
+    const formalRun = vi.fn(formalPass);
+    const env = setupBuild({
+      script: specWithFormalThenCode(),
+      reviewer: passingReviewer,
+      cleanRun: cleanPassWhenCodePresent,
+      formalRun,
+    });
+    await env.orch.start();
+    await emit(env, opened(issue(1, { body: tasks(1) })));
+
+    expect((await env.store.list())[0]!.state).toBe("ready");
+    expect(formalRun).toHaveBeenCalledTimes(2);
+    expect(env.tracker.autoMerges).toHaveLength(1);
+  });
+
+  it("blocks when a formal file does not pass", async () => {
+    const env = setupBuild({
+      script: specWithFormalThenCode(),
+      reviewer: passingReviewer,
+      cleanRun: cleanPassWhenCodePresent,
+      formalRun: async () => ({ kind: "error", exitCode: 1 }),
+    });
+    await env.orch.start();
+    await emit(env, opened(issue(1, { body: tasks(1) })));
+
+    expect((await env.store.list())[0]!.state).toBe("blocked");
+    expect(env.tracker.autoMerges).toEqual([]);
+  });
+
+  it("blocks when a broken example does not fail", async () => {
+    const env = setupBuild({
+      script: specWithFormalThenCode(),
+      reviewer: passingReviewer,
+      cleanRun: cleanPassWhenCodePresent,
+      formalRun: async () => ({ kind: "ok", exitCode: 0 }),
+    });
+    await env.orch.start();
+    await emit(env, opened(issue(1, { body: tasks(1) })));
+
+    expect((await env.store.list())[0]!.state).toBe("blocked");
+    expect(env.tracker.autoMerges).toEqual([]);
+  });
+
+  it("blocks when a broken example times out instead of failing", async () => {
+    const env = setupBuild({
+      script: specWithFormalThenCode(),
+      reviewer: passingReviewer,
+      cleanRun: cleanPassWhenCodePresent,
+      formalRun: async (file) =>
+        /Broken\.(tla|jml)$/.test(file.path) ? { kind: "timeout", exitCode: null } : { kind: "ok", exitCode: 0 },
+    });
+    await env.orch.start();
+    await emit(env, opened(issue(1, { body: tasks(1) })));
+
+    expect((await env.store.list())[0]!.state).toBe("blocked");
+    expect(env.tracker.autoMerges).toEqual([]);
+  });
+
+  it("does not run formal checks when formalRun is not given", async () => {
+    const env = setupBuild({
+      script: specWithFormalThenCode(),
+      reviewer: passingReviewer,
+      cleanRun: cleanPassWhenCodePresent,
+    });
+    await env.orch.start();
+    await emit(env, opened(issue(1, { body: tasks(1) })));
+
+    expect((await env.store.list())[0]!.state).toBe("ready");
   });
 });
